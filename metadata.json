@@ -1,0 +1,6 @@
+{
+  "name": "Stride",
+  "description": "One-tap AI career companion for resume building, 50-portal job and internship discovery, automated Gmail applications, voice interview coaching, and Workspace deadline tracking.",
+  "requestFramePermissions": ["microphone", "geolocation"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

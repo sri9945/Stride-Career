@@ -1,0 +1,337 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Global Safety Net: Default-deny everything not explicitly authorized
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // --- Primitive Helpers ---
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerified() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isVerifiedOwner(userId) {
+      return isVerified() && request.auth.uid == userId;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isStringBounded(val, minLen, maxLen) {
+      return val is string && val.size() >= minLen && val.size() <= maxLen;
+    }
+
+    function isOptionalStringBounded(data, field, maxLen) {
+      return !(field in data) || (data[field] is string && data[field].size() <= maxLen);
+    }
+
+    function isStringListBounded(listVal, maxItems) {
+      return listVal is list && listVal.size() <= maxItems && (listVal.size() == 0 || listVal[0] is string);
+    }
+
+    // --- Validation Blueprints ---
+    function isValidUserProfile(data, userId) {
+      return data.keys().hasAll(['uid', 'displayName', 'email', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly([
+          'uid', 'displayName', 'email', 'targetRole', 'experienceLevel',
+          'preferredCity', 'skills', 'preferredPortals', 'createdAt', 'updatedAt'
+        ])
+        && data.uid == userId
+        && isValidId(data.uid)
+        && isStringBounded(data.displayName, 1, 120)
+        && isStringBounded(data.email, 3, 200)
+        && isOptionalStringBounded(data, 'targetRole', 120)
+        && (!('experienceLevel' in data) || data.experienceLevel in [
+          'Student / Intern', 'Fresher (0-1 yrs)', 'Junior (1-3 yrs)', 'Mid-Level (3-6 yrs)', 'Senior (6+ yrs)'
+        ])
+        && isOptionalStringBounded(data, 'preferredCity', 100)
+        && (!('skills' in data) || isStringListBounded(data.skills, 40))
+        && (!('preferredPortals' in data) || isStringListBounded(data.preferredPortals, 55))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidResume(data, userId) {
+      return data.keys().hasAll(['ownerId', 'title', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly([
+          'ownerId', 'title', 'fullName', 'headline', 'phone', 'location', 'links',
+          'summary', 'skills', 'experienceText', 'projectsText', 'educationText',
+          'atsScore', 'analysisSummary', 'createdAt', 'updatedAt'
+        ])
+        && data.ownerId == userId
+        && isValidId(data.ownerId)
+        && isStringBounded(data.title, 1, 120)
+        && isOptionalStringBounded(data, 'fullName', 120)
+        && isOptionalStringBounded(data, 'headline', 200)
+        && isOptionalStringBounded(data, 'phone', 40)
+        && isOptionalStringBounded(data, 'location', 120)
+        && isOptionalStringBounded(data, 'links', 500)
+        && isOptionalStringBounded(data, 'summary', 3000)
+        && (!('skills' in data) || isStringListBounded(data.skills, 50))
+        && isOptionalStringBounded(data, 'experienceText', 12000)
+        && isOptionalStringBounded(data, 'projectsText', 10000)
+        && isOptionalStringBounded(data, 'educationText', 4000)
+        && (!('atsScore' in data) || (data.atsScore is number && data.atsScore >= 0 && data.atsScore <= 100))
+        && isOptionalStringBounded(data, 'analysisSummary', 12000)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidApplication(data, userId) {
+      return data.keys().hasAll(['ownerId', 'roleTitle', 'company', 'status', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly([
+          'ownerId', 'roleTitle', 'company', 'portalName', 'portalCategory', 'roleType',
+          'location', 'stipendOrSalary', 'applyEmail', 'applyUrl', 'status',
+          'coverLetterSubject', 'coverLetterBody', 'matchReason', 'feedbackNotes',
+          'deadlineIso', 'gmailMessageId', 'calendarEventId', 'taskId', 'createdAt', 'updatedAt'
+        ])
+        && data.ownerId == userId
+        && isValidId(data.ownerId)
+        && isStringBounded(data.roleTitle, 1, 160)
+        && isStringBounded(data.company, 1, 140)
+        && isOptionalStringBounded(data, 'portalName', 100)
+        && isOptionalStringBounded(data, 'portalCategory', 100)
+        && (!('roleType' in data) || data.roleType in ['Internship', 'Full-Time', 'Apprenticeship', 'Freelance', 'Contract'])
+        && isOptionalStringBounded(data, 'location', 120)
+        && isOptionalStringBounded(data, 'stipendOrSalary', 100)
+        && isOptionalStringBounded(data, 'applyEmail', 200)
+        && isOptionalStringBounded(data, 'applyUrl', 500)
+        && data.status in ['saved', 'applied', 'assessment', 'interviewing', 'offer', 'rejected']
+        && isOptionalStringBounded(data, 'coverLetterSubject', 250)
+        && isOptionalStringBounded(data, 'coverLetterBody', 10000)
+        && isOptionalStringBounded(data, 'matchReason', 1500)
+        && isOptionalStringBounded(data, 'feedbackNotes', 4000)
+        && isOptionalStringBounded(data, 'deadlineIso', 64)
+        && isOptionalStringBounded(data, 'gmailMessageId', 128)
+        && isOptionalStringBounded(data, 'calendarEventId', 128)
+        && isOptionalStringBounded(data, 'taskId', 128)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidNote(data, userId) {
+      return data.keys().hasAll(['ownerId', 'title', 'body', 'category', 'pinned', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['ownerId', 'title', 'body', 'category', 'pinned', 'createdAt', 'updatedAt'])
+        && data.ownerId == userId
+        && isValidId(data.ownerId)
+        && isStringBounded(data.title, 1, 160)
+        && isStringBounded(data.body, 0, 8000)
+        && data.category in ['Interview Prep', 'Company Research', 'Resume Ideas', 'Networking', 'Courses']
+        && data.pinned is bool
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidDeadline(data, userId) {
+      return data.keys().hasAll(['ownerId', 'title', 'dueAtIso', 'alarmEnabled', 'completed', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly([
+          'ownerId', 'title', 'company', 'dueAtIso', 'reminderMinutes', 'alarmEnabled',
+          'completed', 'calendarEventId', 'taskId', 'meetUrl', 'createdAt', 'updatedAt'
+        ])
+        && data.ownerId == userId
+        && isValidId(data.ownerId)
+        && isStringBounded(data.title, 1, 180)
+        && isOptionalStringBounded(data, 'company', 140)
+        && isStringBounded(data.dueAtIso, 4, 64)
+        && (!('reminderMinutes' in data) || (data.reminderMinutes is number && data.reminderMinutes >= 0 && data.reminderMinutes <= 43200))
+        && data.alarmEnabled is bool
+        && data.completed is bool
+        && isOptionalStringBounded(data, 'calendarEventId', 128)
+        && isOptionalStringBounded(data, 'taskId', 128)
+        && isOptionalStringBounded(data, 'meetUrl', 300)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    // --- Collection: Private User Profiles ---
+    match /users/{userId} {
+      allow get: if isOwner(userId) && isValidId(userId);
+      allow list: if false;
+
+      allow create: if isVerifiedOwner(userId)
+        && isValidId(userId)
+        && isValidUserProfile(incoming(), userId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isVerifiedOwner(userId)
+        && isValidId(userId)
+        && isValidUserProfile(incoming(), userId)
+        && incoming().uid == existing().uid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'displayName', 'targetRole', 'experienceLevel', 'preferredCity',
+            'skills', 'preferredPortals', 'updatedAt'
+          ])
+        );
+
+      allow delete: if isVerifiedOwner(userId) && isValidId(userId);
+
+      // --- Subcollection: Resumes ---
+      match /resumes/{resumeId} {
+        allow get: if isOwner(userId) && isValidId(userId) && isValidId(resumeId);
+        allow list: if isOwner(userId) && resource.data.ownerId == request.auth.uid;
+
+        allow create: if isVerifiedOwner(userId)
+          && isValidId(userId)
+          && isValidId(resumeId)
+          && isValidResume(incoming(), userId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && exists(/databases/$(database)/documents/users/$(userId));
+
+        allow update: if isVerifiedOwner(userId)
+          && isValidId(userId)
+          && isValidId(resumeId)
+          && isValidResume(incoming(), userId)
+          && incoming().ownerId == existing().ownerId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && exists(/databases/$(database)/documents/users/$(userId))
+          && (
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'title', 'fullName', 'headline', 'phone', 'location', 'links',
+              'summary', 'skills', 'experienceText', 'projectsText', 'educationText',
+              'atsScore', 'analysisSummary', 'updatedAt'
+            ])
+          );
+
+        allow delete: if isVerifiedOwner(userId)
+          && isValidId(userId)
+          && isValidId(resumeId)
+          && exists(/databases/$(database)/documents/users/$(userId));
+      }
+
+      // --- Subcollection: Applications ---
+      match /applications/{applicationId} {
+        allow get: if isOwner(userId) && isValidId(userId) && isValidId(applicationId);
+        allow list: if isOwner(userId) && resource.data.ownerId == request.auth.uid;
+
+        allow create: if isVerifiedOwner(userId)
+          && isValidId(userId)
+          && isValidId(applicationId)
+          && isValidApplication(incoming(), userId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && exists(/databases/$(database)/documents/users/$(userId));
+
+        allow update: if isVerifiedOwner(userId)
+          && isValidId(userId)
+          && isValidId(applicationId)
+          && isValidApplication(incoming(), userId)
+          && incoming().ownerId == existing().ownerId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && exists(/databases/$(database)/documents/users/$(userId))
+          && (
+            // Action 1: Active application updates (blocked once status is terminal: offer/rejected)
+            (!(existing().status in ['offer', 'rejected']) && incoming().diff(existing()).affectedKeys().hasOnly([
+              'roleTitle', 'company', 'portalName', 'portalCategory', 'roleType',
+              'location', 'stipendOrSalary', 'applyEmail', 'applyUrl', 'status',
+              'coverLetterSubject', 'coverLetterBody', 'matchReason', 'feedbackNotes',
+              'deadlineIso', 'gmailMessageId', 'calendarEventId', 'taskId', 'updatedAt'
+            ]))
+            ||
+            // Action 2: Post-outcome reflection notes on terminal applications
+            ((existing().status in ['offer', 'rejected']) && incoming().diff(existing()).affectedKeys().hasOnly([
+              'feedbackNotes', 'updatedAt'
+            ]))
+          );
+
+        allow delete: if isVerifiedOwner(userId)
+          && isValidId(userId)
+          && isValidId(applicationId)
+          && exists(/databases/$(database)/documents/users/$(userId));
+      }
+
+      // --- Subcollection: Career Notes (Keep-style) ---
+      match /notes/{noteId} {
+        allow get: if isOwner(userId) && isValidId(userId) && isValidId(noteId);
+        allow list: if isOwner(userId) && resource.data.ownerId == request.auth.uid;
+
+        allow create: if isVerifiedOwner(userId)
+          && isValidId(userId)
+          && isValidId(noteId)
+          && isValidNote(incoming(), userId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && exists(/databases/$(database)/documents/users/$(userId));
+
+        allow update: if isVerifiedOwner(userId)
+          && isValidId(userId)
+          && isValidId(noteId)
+          && isValidNote(incoming(), userId)
+          && incoming().ownerId == existing().ownerId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && exists(/databases/$(database)/documents/users/$(userId))
+          && (
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'title', 'body', 'category', 'pinned', 'updatedAt'
+            ])
+          );
+
+        allow delete: if isVerifiedOwner(userId)
+          && isValidId(userId)
+          && isValidId(noteId)
+          && exists(/databases/$(database)/documents/users/$(userId));
+      }
+
+      // --- Subcollection: Deadlines & Alarms ---
+      match /deadlines/{deadlineId} {
+        allow get: if isOwner(userId) && isValidId(userId) && isValidId(deadlineId);
+        allow list: if isOwner(userId) && resource.data.ownerId == request.auth.uid;
+
+        allow create: if isVerifiedOwner(userId)
+          && isValidId(userId)
+          && isValidId(deadlineId)
+          && isValidDeadline(incoming(), userId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && exists(/databases/$(database)/documents/users/$(userId));
+
+        allow update: if isVerifiedOwner(userId)
+          && isValidId(userId)
+          && isValidId(deadlineId)
+          && isValidDeadline(incoming(), userId)
+          && incoming().ownerId == existing().ownerId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && exists(/databases/$(database)/documents/users/$(userId))
+          && (
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'title', 'company', 'dueAtIso', 'reminderMinutes', 'alarmEnabled',
+              'completed', 'calendarEventId', 'taskId', 'meetUrl', 'updatedAt'
+            ])
+          );
+
+        allow delete: if isVerifiedOwner(userId)
+          && isValidId(userId)
+          && isValidId(deadlineId)
+          && exists(/databases/$(database)/documents/users/$(userId));
+      }
+    }
+  }
+}

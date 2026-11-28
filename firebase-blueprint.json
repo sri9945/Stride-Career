@@ -1,0 +1,343 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Private user career profile and preferences for Stride.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "displayName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "maxLength": 200
+        },
+        "targetRole": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "experienceLevel": {
+          "type": "string",
+          "enum": ["Student / Intern", "Fresher (0-1 yrs)", "Junior (1-3 yrs)", "Mid-Level (3-6 yrs)", "Senior (6+ yrs)"]
+        },
+        "preferredCity": {
+          "type": "string",
+          "maxLength": 100
+        },
+        "skills": {
+          "type": "array",
+          "description": "Up to 40 core skills"
+        },
+        "preferredPortals": {
+          "type": "array",
+          "description": "Up to 55 preferred portal IDs"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["uid", "displayName", "email", "createdAt", "updatedAt"]
+    },
+    "ResumeDoc": {
+      "title": "ResumeDoc",
+      "description": "Structured candidate resume with AI ATS analysis.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "fullName": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "headline": {
+          "type": "string",
+          "maxLength": 200
+        },
+        "phone": {
+          "type": "string",
+          "maxLength": 40
+        },
+        "location": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "links": {
+          "type": "string",
+          "maxLength": 500
+        },
+        "summary": {
+          "type": "string",
+          "maxLength": 3000
+        },
+        "skills": {
+          "type": "array",
+          "description": "Up to 50 skills"
+        },
+        "experienceText": {
+          "type": "string",
+          "maxLength": 12000
+        },
+        "projectsText": {
+          "type": "string",
+          "maxLength": 10000
+        },
+        "educationText": {
+          "type": "string",
+          "maxLength": 4000
+        },
+        "atsScore": {
+          "type": "number"
+        },
+        "analysisSummary": {
+          "type": "string",
+          "maxLength": 12000
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["ownerId", "title", "createdAt", "updatedAt"]
+    },
+    "ApplicationDoc": {
+      "title": "ApplicationDoc",
+      "description": "Tracked job or internship application across the 50-portal ecosystem.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "roleTitle": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160
+        },
+        "company": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 140
+        },
+        "portalName": {
+          "type": "string",
+          "maxLength": 100
+        },
+        "portalCategory": {
+          "type": "string",
+          "maxLength": 100
+        },
+        "roleType": {
+          "type": "string",
+          "enum": ["Internship", "Full-Time", "Apprenticeship", "Freelance", "Contract"]
+        },
+        "location": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "stipendOrSalary": {
+          "type": "string",
+          "maxLength": 100
+        },
+        "applyEmail": {
+          "type": "string",
+          "maxLength": 200
+        },
+        "applyUrl": {
+          "type": "string",
+          "maxLength": 500
+        },
+        "status": {
+          "type": "string",
+          "enum": ["saved", "applied", "assessment", "interviewing", "offer", "rejected"]
+        },
+        "coverLetterSubject": {
+          "type": "string",
+          "maxLength": 250
+        },
+        "coverLetterBody": {
+          "type": "string",
+          "maxLength": 10000
+        },
+        "matchReason": {
+          "type": "string",
+          "maxLength": 1500
+        },
+        "feedbackNotes": {
+          "type": "string",
+          "maxLength": 4000
+        },
+        "deadlineIso": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "gmailMessageId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "calendarEventId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "taskId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["ownerId", "roleTitle", "company", "status", "createdAt", "updatedAt"]
+    },
+    "CareerNote": {
+      "title": "CareerNote",
+      "description": "Keep-style career note or interview prep card stored in Firestore.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160
+        },
+        "body": {
+          "type": "string",
+          "maxLength": 8000
+        },
+        "category": {
+          "type": "string",
+          "enum": ["Interview Prep", "Company Research", "Resume Ideas", "Networking", "Courses"]
+        },
+        "pinned": {
+          "type": "boolean"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["ownerId", "title", "body", "category", "pinned", "createdAt", "updatedAt"]
+    },
+    "DeadlineItem": {
+      "title": "DeadlineItem",
+      "description": "Deadline and alarm reminder item synced with Google Calendar and Tasks.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 180
+        },
+        "company": {
+          "type": "string",
+          "maxLength": 140
+        },
+        "dueAtIso": {
+          "type": "string",
+          "minLength": 4,
+          "maxLength": 64
+        },
+        "reminderMinutes": {
+          "type": "number"
+        },
+        "alarmEnabled": {
+          "type": "boolean"
+        },
+        "completed": {
+          "type": "boolean"
+        },
+        "calendarEventId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "taskId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "meetUrl": {
+          "type": "string",
+          "maxLength": 300
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["ownerId", "title", "dueAtIso", "alarmEnabled", "completed", "createdAt", "updatedAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Private user career profile and preferences."
+    },
+    "/users/{userId}/resumes/{resumeId}": {
+      "schema": { "$ref": "#/entities/ResumeDoc" },
+      "description": "User-owned structured resumes and ATS analyses."
+    },
+    "/users/{userId}/applications/{applicationId}": {
+      "schema": { "$ref": "#/entities/ApplicationDoc" },
+      "description": "User-owned tracked applications across 50 job and internship portals."
+    },
+    "/users/{userId}/notes/{noteId}": {
+      "schema": { "$ref": "#/entities/CareerNote" },
+      "description": "User-owned Keep-style career notes and checklists."
+    },
+    "/users/{userId}/deadlines/{deadlineId}": {
+      "schema": { "$ref": "#/entities/DeadlineItem" },
+      "description": "User-owned deadline markers, alarms, and Calendar/Task sync records."
+    }
+  }
+}
