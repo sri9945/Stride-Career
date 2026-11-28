@@ -7,6 +7,11 @@ import type {
   ResumeAnalysisResult,
   ResumeDoc,
 } from '../types';
+import {
+  discoverJobsKeylessBrowser,
+  fetchNearbyHubsKeylessBrowser,
+  recommendCoursesKeylessBrowser,
+} from './keylessBrowser';
 
 function sanitizeClientError(raw: string, status: number): string {
   const lower = raw.toLowerCase();
@@ -17,6 +22,9 @@ function sanitizeClientError(raw: string, status: number): string {
     lower.includes('ai.dev/rate-limit')
   ) {
     return 'SRII AI Friend is momentarily catching up on high demand. Please retry in a few seconds.';
+  }
+  if (status === 404 && typeof window !== 'undefined' && window.location.hostname.endsWith('github.io')) {
+    return 'This AI feature requires the live Stride backend server (GitHub Pages hosts static frontend files only). Keyless job discovery, hiring hubs, courses, and browser speech work directly here!';
   }
   if (raw.trim().startsWith('{') && raw.includes('"error"')) {
     return 'Service is briefly busy. Please try again in a few moments.';
@@ -30,8 +38,9 @@ async function postJson<T>(url: string, body: unknown): Promise<T> {
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(body),
   });
-  const data = await res.json().catch(() => ({}));
-  if (!res.ok) {
+  const contentType = res.headers.get('content-type') || '';
+  const data = contentType.includes('application/json') ? await res.json().catch(() => ({})) : {};
+  if (!res.ok || !contentType.includes('application/json')) {
     const rawMsg = (data as { error?: string }).error || `Request failed (${res.status})`;
     throw new Error(sanitizeClientError(String(rawMsg), res.status));
   }
@@ -101,12 +110,16 @@ export async function discoverJobsWithAI(params: {
   includeCollegeInternships?: boolean;
   includeFresherRoles?: boolean;
 }) {
-  return postJson<{
-    jobs: DiscoveredJob[];
-    summaryNote: string;
-    rawMarkdown: string;
-    sources: GroundingSource[];
-  }>('/api/ai/discover-jobs', params);
+  try {
+    return await postJson<{
+      jobs: DiscoveredJob[];
+      summaryNote: string;
+      rawMarkdown: string;
+      sources: GroundingSource[];
+    }>('/api/ai/discover-jobs', params);
+  } catch {
+    return discoverJobsKeylessBrowser(params);
+  }
 }
 
 export async function fetchNearbyHubsWithAI(params: {
@@ -115,10 +128,14 @@ export async function fetchNearbyHubsWithAI(params: {
   latitude?: number;
   longitude?: number;
 }) {
-  return postJson<{
-    markdown: string;
-    places: Array<{ title: string; uri: string; reviewSnippets: string[] }>;
-  }>('/api/ai/nearby-hubs', params);
+  try {
+    return await postJson<{
+      markdown: string;
+      places: Array<{ title: string; uri: string; reviewSnippets: string[] }>;
+    }>('/api/ai/nearby-hubs', params);
+  } catch {
+    return fetchNearbyHubsKeylessBrowser(params.city, params.targetRole);
+  }
 }
 
 export async function generateCoverLetterWithAI(params: {
@@ -165,11 +182,18 @@ export async function recommendCoursesWithAI(params: {
   currentSkills: string[];
   missingSkills: string[];
 }) {
-  return postJson<{
-    courses: CourseRecommendation[];
-    roadmapMarkdown: string;
-    sources: GroundingSource[];
-  }>('/api/ai/courses', params);
+  try {
+    return await postJson<{
+      courses: CourseRecommendation[];
+      roadmapMarkdown: string;
+      sources: GroundingSource[];
+    }>('/api/ai/courses', params);
+  } catch {
+    return recommendCoursesKeylessBrowser({
+      targetRole: params.targetRole,
+      missingSkills: params.missingSkills,
+    });
+  }
 }
 
 export async function sendCoachChatMessage(params: {

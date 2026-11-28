@@ -657,7 +657,7 @@ export function DiscoverPortalsView({
         <div className="lg:col-span-5 relative min-h-[220px] bg-slate-100">
           {!imgError ? (
             <img
-              src="/src/assets/images/portal_campus_hub_1795435881055.jpg"
+              src="./src/assets/images/portal_campus_hub_1795435881055.jpg"
               alt="Modern technology park and university innovation courtyard"
               referrerPolicy="no-referrer"
               onError={() => setImgError(true)}

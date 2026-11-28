@@ -144,13 +144,20 @@ function StrideAppInner() {
   };
 
   useEffect(() => {
+    const fallbackTimer = window.setTimeout(() => {
+      setAuthReady(true);
+    }, 3000);
     const unsub = initAuthListener(({ user: u, accessToken: tok, needsWorkspaceReconnect: needs }) => {
+      window.clearTimeout(fallbackTimer);
       setUser(u);
       setAccessToken(tok);
       setNeedsWorkspaceReconnect(needs);
       setAuthReady(true);
     });
-    return () => unsub();
+    return () => {
+      window.clearTimeout(fallbackTimer);
+      unsub();
+    };
   }, []);
 
   useEffect(() => {
@@ -239,9 +246,14 @@ function StrideAppInner() {
       setNeedsWorkspaceReconnect(!res.accessToken);
       notify('Signed in with Google Workspace & Firestore cloud sync.');
     } catch (err) {
-      setAuthError(
-        err instanceof Error ? err.message : 'Google sign-in was cancelled or blocked.'
-      );
+      const raw = err instanceof Error ? err.message : 'Google sign-in was cancelled or blocked.';
+      if (raw.includes('unauthorized-domain')) {
+        setAuthError(
+          `Add "${window.location.hostname}" to Firebase Console > Authentication > Settings > Authorized domains to enable Google Sign-In on this GitHub Pages URL.`
+        );
+      } else {
+        setAuthError(raw);
+      }
     } finally {
       setSigningIn(false);
     }
@@ -387,7 +399,7 @@ function StrideAppInner() {
             <div className="lg:col-span-6 rounded-xl overflow-hidden border border-slate-200 bg-slate-100 min-h-[320px]">
               {!heroImgErr ? (
                 <img
-                  src="/src/assets/images/hero_career_studio_1795435911821.jpg"
+                  src="./src/assets/images/hero_career_studio_1795435911821.jpg"
                   alt="Sunlit modern career workspace desk"
                   referrerPolicy="no-referrer"
                   onError={() => setHeroImgErr(true)}
@@ -705,7 +717,7 @@ function StrideAppInner() {
                   <div className="w-14 h-14 rounded-full overflow-hidden border border-slate-200 bg-slate-100 shrink-0">
                     {!coachImgErr ? (
                       <img
-                        src="/src/assets/images/coach_avatar_maya_1795435879455.jpg"
+                        src="./src/assets/images/coach_avatar_maya_1795435879455.jpg"
                         alt="SRII AI Friend"
                         referrerPolicy="no-referrer"
                         onError={() => setCoachImgErr(true)}

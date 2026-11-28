@@ -513,7 +513,7 @@ export function InterviewCoachView({
               <div className="w-16 h-16 rounded-full overflow-hidden border border-slate-200 bg-slate-100 shrink-0">
                 {!imgError ? (
                   <img
-                    src="/src/assets/images/coach_avatar_maya_1795435879455.jpg"
+                    src="./src/assets/images/coach_avatar_maya_1795435879455.jpg"
                     alt="SRII AI Friend portrait"
                     referrerPolicy="no-referrer"
                     onError={() => setImgError(true)}
