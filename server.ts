@@ -1065,6 +1065,10 @@ Start by greeting them warmly as SRII AI Friend in 1-2 short sentences and askin
     ? path.resolve(process.cwd(), 'dist')
     : path.resolve(process.cwd(), 'public');
 
+  app.get('/google4f3410bbebc65269.html', (_req, res) => {
+    res.sendFile(path.join(publicOrDistDir, 'google4f3410bbebc65269.html'));
+  });
+
   app.get(['/privacy-policy', '/privacy-policy/', '/privacy-policy.html'], (_req, res) => {
     res.sendFile(path.join(publicOrDistDir, 'privacy-policy', 'index.html'));
   });

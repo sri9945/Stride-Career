@@ -487,16 +487,6 @@ function StrideAppInner() {
               <StrideLogo size="sm" />
               <span aria-hidden="true">·</span>
               <span>Personal AI Career Companion</span>
-              <span aria-hidden="true">·</span>
-              <span>
-                Site Owner &amp; Contact:{' '}
-                <a
-                  href="mailto:sriarun9945@gmail.com"
-                  className="font-medium text-slate-700 hover:text-[#0B57D0] underline underline-offset-2"
-                >
-                  sriarun9945@gmail.com
-                </a>
-              </span>
             </div>
             <div className="flex flex-wrap items-center gap-5 shrink-0">
               <a
@@ -602,15 +592,7 @@ function StrideAppInner() {
             </a>
             <span aria-hidden="true">·</span>
             <a href="./terms/" className="hover:text-[#0B57D0] transition-colors whitespace-nowrap">
-              Terms
-            </a>
-            <span aria-hidden="true">·</span>
-            <a
-              href="mailto:sriarun9945@gmail.com"
-              className="hover:text-[#0B57D0] transition-colors truncate"
-              title="Site Owner Contact"
-            >
-              sriarun9945@gmail.com
+              Terms &amp; Conditions
             </a>
           </div>
 
