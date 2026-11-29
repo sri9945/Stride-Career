@@ -1,7 +1,12 @@
-import { useEffect, useState } from 'react';
-import { Calendar, CheckCircle2, Mail, Send, Sparkles, X } from 'lucide-react';
+import { useEffect, useMemo, useState } from 'react';
+import { Calendar, CheckCircle2, Download, Lock, Mail, Paperclip, Send, Sparkles, X } from 'lucide-react';
 import { generateCoverLetterWithAI } from '../lib/aiApi';
 import { getPortalStatusUrl } from '../data/portals';
+import {
+  buildResumePdfInputFromDocs,
+  downloadGeneratedResumePdf,
+  generateResumePdf,
+} from '../lib/resumePdf';
 import {
   createApplicationDoc,
   createDeadlineDoc,
@@ -182,6 +187,22 @@ export function OneTapApplyDrawer({
   const hasRecruiterEmail = Boolean(applyEmail.trim() && applyEmail.includes('@'));
   const resolvedRecipient = hasRecruiterEmail ? applyEmail.trim() : selfEmail;
 
+  // Mandatory auto-generated Resume PDF (regenerated cleanly from active resume + optional uploaded photo)
+  const mandatoryResumePdf = useMemo(() => {
+    if (!open) return null;
+    try {
+      const pdfInput = buildResumePdfInputFromDocs({
+        uid,
+        userEmail: selfEmail,
+        profile,
+        activeResume,
+      });
+      return generateResumePdf(pdfInput);
+    } catch {
+      return null;
+    }
+  }, [open, uid, selfEmail, profile, activeResume]);
+
   const executeApply = async () => {
     setSubmitting(true);
     setError('');
@@ -228,10 +249,27 @@ export function OneTapApplyDrawer({
               baseBody,
             ].join('\n');
 
+        // Mandatory PDF attachment — generated freshly if needed, never skipped
+        const pdfToAttach =
+          mandatoryResumePdf ??
+          generateResumePdf(
+            buildResumePdfInputFromDocs({
+              uid,
+              userEmail: selfEmail,
+              profile,
+              activeResume,
+            })
+          );
+
         const sent = await sendGmailApplication(accessToken, {
           to: resolvedRecipient,
           subject: finalSubject,
           body: finalBody,
+          attachment: {
+            filename: pdfToAttach.filename,
+            mimeType: 'application/pdf',
+            base64: pdfToAttach.base64,
+          },
         });
         gmailMessageId = sent.id;
         gmailSentUrl = sent.sentUrl || getGmailSentUrl(sent.id);
@@ -258,10 +296,11 @@ export function OneTapApplyDrawer({
         taskId = task.id;
       }
 
+      const attachedLabel = mandatoryResumePdf?.filename || 'Resume.pdf';
       const dispatchNote = gmailMessageId
         ? hasRecruiterEmail
-          ? `Sent directly via Gmail to ${resolvedRecipient} (verified in Gmail Sent)`
-          : `Gmail Application Packet sent to ${resolvedRecipient} (verified in Gmail Sent) — open ${portalName.trim()} link to finalize form`
+          ? `Sent directly via Gmail to ${resolvedRecipient} with mandatory PDF attached (${attachedLabel}) — verified in Gmail Sent`
+          : `Gmail Application Packet sent to ${resolvedRecipient} with mandatory PDF attached (${attachedLabel}) — open ${portalName.trim()} link to finalize form`
         : 'Saved in tracker (not sent via Gmail yet)';
 
       if (existingApplication) {
@@ -343,10 +382,16 @@ export function OneTapApplyDrawer({
     if (willUseWorkspace) {
       const actionLines: string[] = [];
       if (willUseGmail) {
+        const pdfName = mandatoryResumePdf?.filename || 'Resume.pdf';
+        const pdfKb = mandatoryResumePdf?.sizeKb || 0;
+        const pdfPhotoText = mandatoryResumePdf?.hasPhoto ? 'includes photo' : 'ATS text layout';
         actionLines.push(
           hasRecruiterEmail
             ? `Gmail (Direct to Recruiter): Send email to ${resolvedRecipient} with subject "${subject.trim() || roleTitle}"`
             : `Gmail (Verified Application Packet): Send cover letter & portal link to your Gmail (${resolvedRecipient}) so it is logged in your Gmail Sent folder`
+        );
+        actionLines.push(
+          `Mandatory Resume PDF Attachment: ${pdfName}${pdfKb ? ` (${pdfKb} KB · ${pdfPhotoText})` : ''}`
         );
       }
       if (syncCalendar && deadlineDate && !existingApplication?.calendarEventId) {
@@ -529,6 +574,36 @@ export function OneTapApplyDrawer({
                 SRII AI Friend&apos;s follow-up tip: {followUpNote}
               </p>
             )}
+
+            {/* Locked Mandatory Resume PDF Attachment Card (non-negotiable) */}
+            <div className="p-3.5 bg-blue-50/70 border border-blue-200 rounded-lg flex flex-wrap items-center justify-between gap-3">
+              <div className="flex items-start gap-2.5 min-w-0">
+                <div className="w-8 h-8 rounded-md bg-white border border-blue-200 flex items-center justify-center shrink-0">
+                  <Paperclip className="w-4 h-4 text-[#0B57D0]" />
+                </div>
+                <div className="min-w-0">
+                  <p className="text-xs font-semibold text-slate-900 flex items-center gap-1.5">
+                    <Lock className="w-3 h-3 text-[#0B57D0] shrink-0" />
+                    <span>Mandatory Resume PDF Attachment (Always Included)</span>
+                  </p>
+                  <p className="text-xs text-slate-600 mt-0.5 font-mono truncate">
+                    {mandatoryResumePdf
+                      ? `${mandatoryResumePdf.filename} · ${mandatoryResumePdf.sizeKb} KB · ${mandatoryResumePdf.hasPhoto ? 'With optional photo' : 'Text-only PDF'}`
+                      : 'Auto-generating Resume PDF from your Resume Studio profile...'}
+                  </p>
+                </div>
+              </div>
+              {mandatoryResumePdf && (
+                <button
+                  type="button"
+                  onClick={() => downloadGeneratedResumePdf(mandatoryResumePdf)}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-[#0B57D0] bg-white border border-blue-200 rounded-md hover:bg-blue-50 whitespace-nowrap shrink-0"
+                >
+                  <Download className="w-3.5 h-3.5" />
+                  Inspect PDF
+                </button>
+              )}
+            </div>
           </div>
 
           <div className="border-t border-slate-200 pt-5 space-y-3">

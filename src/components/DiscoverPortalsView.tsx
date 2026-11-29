@@ -33,6 +33,10 @@ import {
   updateUserProfile,
 } from '../lib/store';
 import {
+  buildResumePdfInputFromDocs,
+  generateResumePdf,
+} from '../lib/resumePdf';
+import {
   createCalendarDeadlineEvent,
   createGoogleTask,
   getGmailSentUrl,
@@ -365,6 +369,16 @@ export function DiscoverPortalsView({
         .filter(Boolean)
         .join(' · ');
 
+      // Mandatory auto-generated Resume PDF attachment (includes optional uploaded photo if set)
+      const mandatoryResumePdf = generateResumePdf(
+        buildResumePdfInputFromDocs({
+          uid,
+          userEmail: selfEmail,
+          profile,
+          activeResume,
+        })
+      );
+
       const finalizeApplication = async () => {
         setApplyingKey(key);
         try {
@@ -378,11 +392,16 @@ export function DiscoverPortalsView({
             }
           }
 
-          // ALWAYS send a real email through Gmail API so it appears in the user's Gmail Sent box
+          // ALWAYS send a real email through Gmail API with the mandatory Resume PDF attached
           const sent = await sendGmailApplication(accessToken, {
             to: targetRecipient,
             subject: emailSubject,
             body: emailBody,
+            attachment: {
+              filename: mandatoryResumePdf.filename,
+              mimeType: 'application/pdf',
+              base64: mandatoryResumePdf.base64,
+            },
           });
           const gmailMessageId = sent.id;
           const gmailSentUrl = sent.sentUrl || getGmailSentUrl(sent.id);
@@ -392,7 +411,7 @@ export function DiscoverPortalsView({
           const [ev, task] = await Promise.all([
             createCalendarDeadlineEvent(accessToken, {
               title: `Follow-up / Deadline: ${job.roleTitle} at ${job.company}`,
-              description: `Portal: ${job.portalName}\nListing: ${job.applyUrl || 'Direct'}\nGmail Sent Receipt: ${gmailSentUrl}\n${draft.followUpNote || ''}`,
+              description: `Portal: ${job.portalName}\nListing: ${job.applyUrl || 'Direct'}\nGmail Sent Receipt: ${gmailSentUrl}\nAttached Resume PDF: ${mandatoryResumePdf.filename}\n${draft.followUpNote || ''}`,
               startIso: new Date(dueDateIso).toISOString(),
               reminderMinutes: 60,
             }),
@@ -402,7 +421,7 @@ export function DiscoverPortalsView({
                 : `Finalize & track portal form: ${job.roleTitle} at ${job.company} (${job.portalName})`,
               notes:
                 draft.followUpNote ||
-                `Gmail Sent link: ${gmailSentUrl} | Portal link: ${job.applyUrl || portalStatus.url}`,
+                `Gmail Sent link: ${gmailSentUrl} | Attached PDF: ${mandatoryResumePdf.filename} | Portal link: ${job.applyUrl || portalStatus.url}`,
               dueIso: new Date(dueDateIso).toISOString(),
             }),
           ]);
@@ -410,8 +429,8 @@ export function DiscoverPortalsView({
           taskId = task.id;
 
           const channelLabel = hasDirectEmail
-            ? `Sent directly via Gmail to ${targetRecipient} (verified in Gmail Sent)`
-            : `Gmail Application Packet sent to ${targetRecipient} (verified in Gmail Sent) — open ${job.portalName} link to finalize portal form`;
+            ? `Sent directly via Gmail to ${targetRecipient} with Resume PDF (${mandatoryResumePdf.filename}) attached`
+            : `Gmail Application Packet sent to ${targetRecipient} with Resume PDF (${mandatoryResumePdf.filename}) attached — open ${job.portalName} link to finalize portal form`;
 
           await createApplicationDoc(uid, {
             roleTitle: job.roleTitle,
@@ -456,8 +475,8 @@ export function DiscoverPortalsView({
 
           onNotify(
             hasDirectEmail
-              ? `Sent real Gmail to ${targetRecipient} — check Gmail Sent or click View in Gmail Sent!`
-              : `Sent Gmail Application Packet to ${targetRecipient} (now in Gmail Sent) and copied cover letter for ${job.portalName}.`
+              ? `Sent real Gmail with ${mandatoryResumePdf.filename} attached to ${targetRecipient}!`
+              : `Sent Gmail Application Packet with ${mandatoryResumePdf.filename} attached to ${targetRecipient} (now in Gmail Sent).`
           );
         } catch (err) {
           setSearchError(
@@ -473,6 +492,7 @@ export function DiscoverPortalsView({
         hasDirectEmail
           ? `Gmail (Direct to Recruiter): Send email to ${targetRecipient} ("${emailSubject}")`
           : `Gmail (Verified Application Packet): Send full cover letter, resume snapshot & portal apply link to ${targetRecipient} so it appears in your Gmail Sent folder (portal requires your login to finalize)`,
+        `Mandatory Resume PDF Attachment: ${mandatoryResumePdf.filename} (${mandatoryResumePdf.sizeKb} KB · ${mandatoryResumePdf.hasPhoto ? 'includes uploaded photo' : 'ATS text layout'})`,
         `Google Calendar: Mark follow-up/deadline alarm on ${dueDateIso.slice(0, 10)}`,
         `Google Tasks: Create follow-up checklist item for ${job.company}`,
       ];
@@ -480,11 +500,11 @@ export function DiscoverPortalsView({
       setApplyingKey(null);
       onRequestConfirm({
         title: hasDirectEmail
-          ? `Send Application via Gmail to ${job.company}`
-          : `Send Gmail Packet & Apply for ${job.company}`,
+          ? `Send Application + Resume PDF via Gmail to ${job.company}`
+          : `Send Gmail Packet + Resume PDF for ${job.company}`,
         description: hasDirectEmail
-          ? `SRII AI Friend drafted your tailored email for ${job.roleTitle}. Confirm to send via Gmail (saved in Gmail Sent), sync Calendar & Tasks, and update your Live Tracker.`
-          : `${job.portalName} does not publish a public recruiter email. Confirm to send the ready-to-submit Application Packet via your Gmail (saved in Gmail Sent), copy your cover letter, sync Calendar & Tasks, and open the portal listing.`,
+          ? `SRII AI Friend drafted your tailored email and generated ${mandatoryResumePdf.filename} for ${job.roleTitle}. Confirm to send via Gmail with the Resume PDF attached, sync Calendar & Tasks, and update your Live Tracker.`
+          : `${job.portalName} does not publish a public recruiter email. Confirm to send the ready-to-submit Application Packet with ${mandatoryResumePdf.filename} attached via your Gmail (saved in Gmail Sent), copy your cover letter, sync Calendar & Tasks, and open the portal listing.`,
         details: actionDetails,
         confirmLabel: hasDirectEmail ? 'Confirm & Send via Gmail' : 'Confirm & Send Gmail Packet',
         onConfirm: finalizeApplication,

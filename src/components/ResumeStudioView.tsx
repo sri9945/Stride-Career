@@ -1,14 +1,17 @@
 import { useEffect, useRef, useState } from 'react';
 import ReactMarkdown from 'react-markdown';
 import {
+  Camera,
+  Download,
+  Eye,
   FileText,
   Plus,
-  Printer,
   Save,
   Sparkles,
   Trash2,
   Upload,
   Volume2,
+  X,
 } from 'lucide-react';
 import {
   analyzeResumeWithAI,
@@ -16,6 +19,14 @@ import {
   speakTextWithFallback,
   uploadAndScoreResumeWithAI,
 } from '../lib/aiApi';
+import {
+  downloadGeneratedResumePdf,
+  generateResumePdf,
+  loadResumePhoto,
+  processUploadedPhotoToJpegDataUrl,
+  saveResumePhoto,
+  type GeneratedResumePdf,
+} from '../lib/resumePdf';
 import { deleteResumeDoc, saveResumeDoc } from '../lib/store';
 import type { ResumeAnalysisResult, ResumeDoc, UserProfile } from '../types';
 
@@ -68,7 +79,12 @@ export function ResumeStudioView({
   const [speaking, setSpeaking] = useState(false);
   const [error, setError] = useState('');
   const [coachTip, setCoachTip] = useState('');
+  const [photoDataUrl, setPhotoDataUrl] = useState<string | null>(null);
+  const [photoProcessing, setPhotoProcessing] = useState(false);
+  const [generatedPdf, setGeneratedPdf] = useState<GeneratedResumePdf | null>(null);
+  const [pdfPreviewUrl, setPdfPreviewUrl] = useState<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const photoInputRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
     if (activeResume) {
@@ -85,7 +101,16 @@ export function ResumeStudioView({
       setEducationText(activeResume.educationText || '');
       setAtsScore(activeResume.atsScore || 0);
     }
-  }, [activeResume?.id]);
+    setPhotoDataUrl(loadResumePhoto(uid, activeResume?.id));
+  }, [activeResume?.id, uid]);
+
+  useEffect(() => {
+    return () => {
+      if (pdfPreviewUrl) {
+        URL.revokeObjectURL(pdfPreviewUrl);
+      }
+    };
+  }, [pdfPreviewUrl]);
 
   const parsedSkills = () =>
     skillsText
@@ -114,6 +139,9 @@ export function ResumeStudioView({
         atsScore,
         analysisSummary: analysis?.detailedMarkdown || activeResume?.analysisSummary || '',
       });
+      if (photoDataUrl) {
+        saveResumePhoto(uid, id, photoDataUrl);
+      }
       onSelectResume(id);
       onNotify(asNew ? 'Created new resume version in cloud storage.' : 'Saved resume changes.');
     } catch (err) {
@@ -337,8 +365,74 @@ export function ResumeStudioView({
     onNotify('Applied upgraded bullet to your resume draft.');
   };
 
-  const handlePrintResume = () => {
-    window.print();
+  const buildCurrentResumePdf = (): GeneratedResumePdf => {
+    return generateResumePdf({
+      fullName: fullName.trim() || profile?.displayName || 'Candidate',
+      email: profile?.email || '',
+      headline: headline.trim(),
+      phone: phone.trim(),
+      location: location.trim(),
+      links: links.trim(),
+      summary: summary.trim(),
+      skills: parsedSkills(),
+      experienceText,
+      projectsText,
+      educationText,
+      photoDataUrl,
+    });
+  };
+
+  const handlePhotoUpload = async (file: File) => {
+    setError('');
+    setPhotoProcessing(true);
+    try {
+      const processed = await processUploadedPhotoToJpegDataUrl(file);
+      setPhotoDataUrl(processed);
+      saveResumePhoto(uid, activeResume?.id, processed);
+      onNotify('Resume photo added (optional). It will appear in your generated Resume PDF.');
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Could not process the selected photo.');
+    } finally {
+      setPhotoProcessing(false);
+      if (photoInputRef.current) {
+        photoInputRef.current.value = '';
+      }
+    }
+  };
+
+  const handleRemovePhoto = () => {
+    setPhotoDataUrl(null);
+    saveResumePhoto(uid, activeResume?.id, null);
+    onNotify('Removed optional resume photo.');
+  };
+
+  const handleGenerateAndDownloadPdf = () => {
+    setError('');
+    try {
+      const pdf = buildCurrentResumePdf();
+      setGeneratedPdf(pdf);
+      if (pdfPreviewUrl) URL.revokeObjectURL(pdfPreviewUrl);
+      setPdfPreviewUrl(URL.createObjectURL(pdf.blob));
+      downloadGeneratedResumePdf(pdf);
+      onNotify(
+        `Generated & downloaded ${pdf.filename} (${pdf.sizeKb} KB${pdf.hasPhoto ? ' · with photo' : ''}).`
+      );
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to build Resume PDF.');
+    }
+  };
+
+  const handlePreviewPdf = () => {
+    setError('');
+    try {
+      const pdf = buildCurrentResumePdf();
+      setGeneratedPdf(pdf);
+      if (pdfPreviewUrl) URL.revokeObjectURL(pdfPreviewUrl);
+      setPdfPreviewUrl(URL.createObjectURL(pdf.blob));
+      onNotify(`Generated live PDF preview for ${pdf.filename} (${pdf.sizeKb} KB).`);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to preview Resume PDF.');
+    }
   };
 
   return (
@@ -384,14 +478,22 @@ export function ResumeStudioView({
           )}
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
           <button
             type="button"
-            onClick={handlePrintResume}
+            onClick={handlePreviewPdf}
             className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 whitespace-nowrap"
           >
-            <Printer className="w-3.5 h-3.5" />
-            Print / Save PDF
+            <Eye className="w-3.5 h-3.5" />
+            Preview PDF
+          </button>
+          <button
+            type="button"
+            onClick={handleGenerateAndDownloadPdf}
+            className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-medium text-white bg-slate-900 rounded-lg hover:bg-slate-800 transition-colors whitespace-nowrap"
+          >
+            <Download className="w-3.5 h-3.5" />
+            Generate &amp; Download PDF
           </button>
           <button
             type="button"
@@ -404,6 +506,47 @@ export function ResumeStudioView({
           </button>
         </div>
       </div>
+
+      {pdfPreviewUrl && generatedPdf && (
+        <section className="bg-white border border-slate-200 rounded-xl p-5 space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <h2 className="text-sm font-semibold text-slate-900">
+                Generated Resume PDF Preview — {generatedPdf.filename}
+              </h2>
+              <p className="text-xs text-slate-500 mt-0.5 font-mono tabular-nums">
+                {generatedPdf.sizeKb} KB · A4 PDF · {generatedPdf.hasPhoto ? 'Includes uploaded photo' : 'Text-only ATS layout'} · Automatically attached to every Gmail application
+              </p>
+            </div>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => downloadGeneratedResumePdf(generatedPdf)}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-white bg-[#0B57D0] rounded-lg hover:bg-[#0842A0] whitespace-nowrap"
+              >
+                <Download className="w-3.5 h-3.5" />
+                Download PDF
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  URL.revokeObjectURL(pdfPreviewUrl);
+                  setPdfPreviewUrl(null);
+                }}
+                aria-label="Close PDF preview"
+                className="p-1.5 text-slate-500 hover:text-slate-900 rounded-md"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+          </div>
+          <iframe
+            src={pdfPreviewUrl}
+            title="Generated Resume PDF Preview"
+            className="w-full h-[540px] border border-slate-200 rounded-lg bg-slate-50"
+          />
+        </section>
+      )}
 
       {error && (
         <div className="p-3.5 text-sm text-red-700 bg-red-50 border border-red-200 rounded-lg">
@@ -527,6 +670,70 @@ export function ResumeStudioView({
               className="mt-1 w-full px-3 py-2 text-sm border border-slate-300 rounded-lg focus:outline-none focus:border-[#0B57D0]"
             />
           </label>
+
+          {/* Optional Candidate Photo Upload for Generated Resume PDF */}
+          <div className="flex flex-wrap items-center justify-between gap-4 p-4 bg-slate-50 border border-slate-200 rounded-lg">
+            <div className="flex items-center gap-3.5">
+              <div className="w-14 h-14 rounded-lg overflow-hidden border border-slate-300 bg-white flex items-center justify-center shrink-0">
+                {photoDataUrl ? (
+                  <img
+                    src={photoDataUrl}
+                    alt="Candidate resume portrait"
+                    referrerPolicy="no-referrer"
+                    className="w-full h-full object-cover"
+                  />
+                ) : (
+                  <Camera className="w-5 h-5 text-slate-400" />
+                )}
+              </div>
+              <div>
+                <p className="text-sm font-medium text-slate-900">
+                  Resume Photo <span className="text-xs font-normal text-slate-500">(Optional)</span>
+                </p>
+                <p className="text-xs text-slate-600 mt-0.5">
+                  {photoDataUrl
+                    ? 'Photo ready — automatically embedded in the top-right header of your generated Resume PDF.'
+                    : 'Upload a headshot (JPG, PNG, or WEBP) if you want your photo printed on your generated Resume PDF.'}
+                </p>
+              </div>
+            </div>
+            <div className="flex items-center gap-2 shrink-0">
+              <input
+                ref={photoInputRef}
+                type="file"
+                accept="image/jpeg,image/png,image/webp"
+                onChange={(e) => {
+                  const chosen = e.target.files?.[0];
+                  if (chosen) {
+                    void handlePhotoUpload(chosen);
+                  }
+                }}
+                className="hidden"
+              />
+              <button
+                type="button"
+                onClick={() => photoInputRef.current?.click()}
+                disabled={photoProcessing}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-800 bg-white border border-slate-300 rounded-lg hover:bg-slate-100 whitespace-nowrap"
+              >
+                <Camera className="w-3.5 h-3.5 text-[#0B57D0]" />
+                {photoProcessing
+                  ? 'Processing...'
+                  : photoDataUrl
+                    ? 'Replace Photo'
+                    : 'Upload Photo (Optional)'}
+              </button>
+              {photoDataUrl && (
+                <button
+                  type="button"
+                  onClick={handleRemovePhoto}
+                  className="px-2.5 py-1.5 text-xs font-medium text-red-700 hover:bg-red-50 rounded-lg whitespace-nowrap"
+                >
+                  Remove
+                </button>
+              )}
+            </div>
+          </div>
 
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
             <label className="block">

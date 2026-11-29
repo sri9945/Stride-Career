@@ -4,22 +4,32 @@
  * Note: Every mutating/sending operation must be confirmed by the user in a modal before invoking these helpers.
  */
 
+function bytesToBase64(bytes: Uint8Array): string {
+  let binary = '';
+  const chunkSize = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + chunkSize));
+  }
+  return btoa(binary);
+}
+
 function toBase64Url(str: string): string {
   const bytes = new TextEncoder().encode(str);
-  let binary = '';
-  for (let i = 0; i < bytes.length; i++) {
-    binary += String.fromCharCode(bytes[i]);
-  }
-  return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+  return bytesToBase64(bytes).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
 }
 
 function toBase64Standard(str: string): string {
   const bytes = new TextEncoder().encode(str);
-  let binary = '';
-  for (let i = 0; i < bytes.length; i++) {
-    binary += String.fromCharCode(bytes[i]);
+  return bytesToBase64(bytes);
+}
+
+function wrapBase64Lines(b64: string, lineLen = 76): string {
+  const clean = b64.replace(/[\r\n\s]/g, '');
+  const lines: string[] = [];
+  for (let i = 0; i < clean.length; i += lineLen) {
+    lines.push(clean.slice(i, i + lineLen));
   }
-  return btoa(binary);
+  return lines.join('\r\n');
 }
 
 function encodeMimeHeaderSubject(subject: string): string {
@@ -70,26 +80,60 @@ async function workspaceFetch<T>(url: string, accessToken: string, init?: Reques
   return data as T;
 }
 
-// --- 1. Gmail API ---
+export interface GmailPdfAttachment {
+  filename: string;
+  mimeType: 'application/pdf';
+  base64: string;
+}
+
+// --- 1. Gmail API (Mandatory Resume PDF Attachment via multipart/mixed MIME) ---
 export async function sendGmailApplication(
   accessToken: string,
-  params: { to: string; subject: string; body: string }
-): Promise<{ id: string; threadId: string; sentUrl: string }> {
+  params: {
+    to: string;
+    subject: string;
+    body: string;
+    attachment: GmailPdfAttachment;
+  }
+): Promise<{ id: string; threadId: string; sentUrl: string; attachedFilename: string }> {
   const cleanTo = params.to.replace(/[\r\n]/g, '').trim();
   if (!cleanTo || !cleanTo.includes('@')) {
     throw new Error('A valid recipient email address is required to send via Gmail.');
   }
+  if (!params.attachment || !params.attachment.base64 || params.attachment.base64.length < 32) {
+    throw new Error('A generated Resume PDF attachment is mandatory before sending any application email.');
+  }
+
+  const safeFilename =
+    (params.attachment.filename || 'Resume.pdf')
+      .replace(/["\\\r\n]/g, '')
+      .replace(/\.pdf$/i, '') + '.pdf';
+
   const encodedSubject = encodeMimeHeaderSubject(params.subject || 'Job Application');
-  const encodedBody = toBase64Standard(params.body || '');
+  const encodedBody = wrapBase64Lines(toBase64Standard(params.body || ''));
+  const encodedPdf = wrapBase64Lines(params.attachment.base64);
+  const boundary = `stride_resume_boundary_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
 
   const mime = [
     `To: ${cleanTo}`,
     `Subject: ${encodedSubject}`,
     'MIME-Version: 1.0',
+    `Content-Type: multipart/mixed; boundary="${boundary}"`,
+    '',
+    `--${boundary}`,
     'Content-Type: text/plain; charset="UTF-8"',
     'Content-Transfer-Encoding: base64',
     '',
     encodedBody,
+    '',
+    `--${boundary}`,
+    `Content-Type: application/pdf; name="${safeFilename}"`,
+    `Content-Disposition: attachment; filename="${safeFilename}"`,
+    'Content-Transfer-Encoding: base64',
+    '',
+    encodedPdf,
+    '',
+    `--${boundary}--`,
   ].join('\r\n');
 
   const raw = toBase64Url(mime);
@@ -104,6 +148,7 @@ export async function sendGmailApplication(
   return {
     ...sent,
     sentUrl: getGmailSentUrl(sent.id),
+    attachedFilename: safeFilename,
   };
 }
 
