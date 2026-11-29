@@ -47,6 +47,7 @@ import { InterviewCoachView } from './components/InterviewCoachView';
 import { CoursesGrowthView } from './components/CoursesGrowthView';
 import { WorkspaceHubView } from './components/WorkspaceHubView';
 import { MayaCoachChatView } from './components/MayaCoachChatView';
+import { StrideLogo } from './components/StrideLogo';
 import type {
   ApplicationDoc,
   CareerNote,
@@ -315,7 +316,8 @@ function StrideAppInner() {
 
   if (!authReady) {
     return (
-      <div className="min-h-screen bg-[#F7F8FA] flex items-center justify-center">
+      <div className="min-h-screen bg-[#F7F8FA] flex flex-col items-center justify-center gap-3">
+        <StrideLogo size="lg" />
         <p className="text-sm text-slate-600">Loading Stride workspace...</p>
       </div>
     );
@@ -328,8 +330,8 @@ function StrideAppInner() {
         {/* Strict 3-Zone Top Bar Contract */}
         <header className="sticky top-0 z-30 bg-white/95 backdrop-blur border-b border-slate-200">
           <div className="max-w-7xl mx-auto px-6 h-16 flex items-center justify-between gap-8">
-            <a href="#top" className="text-lg font-bold tracking-tight text-slate-900 whitespace-nowrap shrink-0">
-              Stride
+            <a href="#top" className="inline-flex items-center whitespace-nowrap shrink-0">
+              <StrideLogo size="md" />
             </a>
             <nav className="hidden md:flex items-center gap-7 text-sm font-medium text-slate-600">
               <a href="#workflow" className="hover:text-slate-900 transition-colors whitespace-nowrap shrink-0">
@@ -480,9 +482,36 @@ function StrideAppInner() {
         </main>
 
         <footer className="border-t border-slate-200 bg-white mt-12">
-          <div className="max-w-7xl mx-auto px-6 py-6 flex flex-wrap items-center justify-between gap-4 text-xs text-slate-500">
-            <span>Stride · Personal AI Career Companion</span>
-            <span>Built for Indian &amp; global students, freshers, and professionals</span>
+          <div className="max-w-7xl mx-auto px-6 py-6 flex flex-col sm:flex-row sm:items-center justify-between gap-4 text-xs text-slate-500">
+            <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5">
+              <StrideLogo size="sm" />
+              <span aria-hidden="true">·</span>
+              <span>Personal AI Career Companion</span>
+              <span aria-hidden="true">·</span>
+              <span>
+                Site Owner &amp; Contact:{' '}
+                <a
+                  href="mailto:sriarun9945@gmail.com"
+                  className="font-medium text-slate-700 hover:text-[#0B57D0] underline underline-offset-2"
+                >
+                  sriarun9945@gmail.com
+                </a>
+              </span>
+            </div>
+            <div className="flex flex-wrap items-center gap-5 shrink-0">
+              <a
+                href="./privacy-policy/"
+                className="font-medium text-slate-600 hover:text-[#0B57D0] transition-colors whitespace-nowrap"
+              >
+                Privacy Policy
+              </a>
+              <a
+                href="./terms/"
+                className="font-medium text-slate-600 hover:text-[#0B57D0] transition-colors whitespace-nowrap"
+              >
+                Terms &amp; Conditions
+              </a>
+            </div>
           </div>
         </footer>
       </div>
@@ -512,7 +541,7 @@ function StrideAppInner() {
       {/* Desktop Sidebar (256px) */}
       <aside className="hidden lg:flex lg:flex-col w-64 shrink-0 bg-white border-r border-slate-200 sticky top-0 h-screen">
         <div className="h-16 px-6 flex items-center border-b border-slate-200">
-          <span className="text-lg font-bold tracking-tight text-slate-900">Stride</span>
+          <StrideLogo size="md" />
         </div>
 
         <nav className="flex-1 px-3 py-4 space-y-1 overflow-y-auto">
@@ -567,6 +596,24 @@ function StrideAppInner() {
             <span className="truncate">Conversational Terms</span>
           </button>
 
+          <div className="px-3 flex flex-wrap items-center gap-x-2 gap-y-1 text-[11px] text-slate-500">
+            <a href="./privacy-policy/" className="hover:text-[#0B57D0] transition-colors whitespace-nowrap">
+              Privacy Policy
+            </a>
+            <span aria-hidden="true">·</span>
+            <a href="./terms/" className="hover:text-[#0B57D0] transition-colors whitespace-nowrap">
+              Terms
+            </a>
+            <span aria-hidden="true">·</span>
+            <a
+              href="mailto:sriarun9945@gmail.com"
+              className="hover:text-[#0B57D0] transition-colors truncate"
+              title="Site Owner Contact"
+            >
+              sriarun9945@gmail.com
+            </a>
+          </div>
+
           <div className="flex items-center justify-between gap-2 pt-1">
             <div className="min-w-0">
               <p className="text-xs font-semibold text-slate-900 truncate">
@@ -592,7 +639,7 @@ function StrideAppInner() {
         <div className="fixed inset-0 z-50 lg:hidden flex">
           <div className="w-64 bg-white h-full border-r border-slate-200 flex flex-col">
             <div className="h-16 px-5 flex items-center justify-between border-b border-slate-200">
-              <span className="text-lg font-bold text-slate-900">Stride</span>
+              <StrideLogo size="md" />
               <button
                 type="button"
                 onClick={() => setMobileMenuOpen(false)}

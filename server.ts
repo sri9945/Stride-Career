@@ -1061,6 +1061,18 @@ Start by greeting them warmly as SRII AI Friend in 1-2 short sentences and askin
     });
   });
 
+  const publicOrDistDir = isProd
+    ? path.resolve(process.cwd(), 'dist')
+    : path.resolve(process.cwd(), 'public');
+
+  app.get(['/privacy-policy', '/privacy-policy/', '/privacy-policy.html'], (_req, res) => {
+    res.sendFile(path.join(publicOrDistDir, 'privacy-policy', 'index.html'));
+  });
+
+  app.get(['/terms', '/terms/', '/terms.html', '/terms-and-conditions', '/terms-and-conditions/'], (_req, res) => {
+    res.sendFile(path.join(publicOrDistDir, 'terms', 'index.html'));
+  });
+
   if (!isProd) {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
