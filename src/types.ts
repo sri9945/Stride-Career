@@ -109,6 +109,14 @@ export interface DeadlineItem {
   updatedAt?: Timestamp;
 }
 
+export interface JobMatchBreakdown {
+  skillPct: number;
+  domainPct: number;
+  experiencePct: number;
+  contextPct: number;
+  learningDelta: number;
+}
+
 export interface DiscoveredJob {
   roleTitle: string;
   company: string;
@@ -126,7 +134,62 @@ export interface DiscoveredJob {
   eligibilitySummary?: string;
   applyChannel?: 'Direct Email + Portal' | 'Direct Email' | 'Portal Apply' | string;
   matchedSkills?: string[];
+  relatedSkills?: string[];
   missingSkills?: string[];
+  matchDomain?: string;
+  learningBoost?: number;
+  semanticScore?: number;
+  emailSource?: string;
+  careersPageUrl?: string;
+  candidateEmails?: string[];
+  descriptionText?: string;
+  sourceUri?: string;
+  sourceTitle?: string;
+  matchBreakdown?: JobMatchBreakdown;
+}
+
+export interface FormattedJobDescription {
+  roleTitle: string;
+  company: string;
+  portalName: string;
+  location: string;
+  roleType: string;
+  stipendOrSalary: string;
+  deadlineIso: string;
+  applyUrl: string;
+  sourceUrl: string;
+  applyEmail: string;
+  overview: string;
+  responsibilities: string[];
+  requirements: string[];
+  niceToHave: string[];
+  benefitsAndPerks: string[];
+  eligibilityNotes: string;
+  applicationTips: string[];
+  matchedSkills: string[];
+  missingSkills: string[];
+  matchScore: number;
+  generatedBy: 'ai' | 'structured';
+}
+
+export interface JobMatchingMeta {
+  engine: string;
+  primaryDomain: string;
+  filteredOutCount: number;
+  learningActive: boolean;
+  embeddingsUsed: boolean;
+  aiReranked: boolean;
+  directEmailCount: number;
+}
+
+export interface ResolvedRecruiterEmailResult {
+  email: string;
+  candidateEmails: string[];
+  verifiedDomain: boolean;
+  confidence: 'verified_listing' | 'company_careers_page' | 'verified_web_search' | 'not_found';
+  sourceUrl: string;
+  careersPageUrl: string;
+  note: string;
 }
 
 export interface GroundingSource {
@@ -154,12 +217,22 @@ export interface InterviewQuestion {
   sampleAnswer: string;
 }
 
+export interface InterviewRubricScores {
+  technicalDepth: number;
+  starStructure: number;
+  clarity: number;
+  roleAlignment: number;
+}
+
 export interface InterviewEvalResult {
   score: number;
   encouragement: string;
   whatWorked: string[];
   howToLevelUp: string[];
   upgradedAnswer: string;
+  rubric?: InterviewRubricScores;
+  followUpQuestion?: string;
+  keyTakeaway?: string;
 }
 
 export interface CourseRecommendation {

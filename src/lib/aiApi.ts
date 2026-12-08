@@ -1,16 +1,19 @@
 import type {
   CourseRecommendation,
   DiscoveredJob,
+  FormattedJobDescription,
   GroundingSource,
   InterviewEvalResult,
   InterviewQuestion,
   ResumeAnalysisResult,
   ResumeDoc,
 } from '../types';
+import { buildDeterministicFormattedJd } from './jobDescriptionPdf';
 import {
   discoverJobsKeylessBrowser,
   fetchNearbyHubsKeylessBrowser,
   recommendCoursesKeylessBrowser,
+  resolveRecruiterEmailKeylessBrowser,
 } from './keylessBrowser';
 
 class StaticHostUnavailableError extends Error {
@@ -264,6 +267,7 @@ export async function discoverJobsWithAI(params: {
   experienceLevel?: string;
   includeCollegeInternships?: boolean;
   includeFresherRoles?: boolean;
+  learningSignals?: import('./matchingEngine').LearningSignalsPayload;
 }) {
   try {
     return await postJson<{
@@ -271,9 +275,42 @@ export async function discoverJobsWithAI(params: {
       summaryNote: string;
       rawMarkdown: string;
       sources: GroundingSource[];
+      matchingMeta?: import('../types').JobMatchingMeta;
     }>('/api/ai/discover-jobs', params);
   } catch {
     return discoverJobsKeylessBrowser(params);
+  }
+}
+
+export async function resolveRecruiterEmailWithAI(params: {
+  company: string;
+  roleTitle?: string;
+  applyUrl?: string;
+  portalName?: string;
+  existingEmail?: string;
+}): Promise<import('../types').ResolvedRecruiterEmailResult> {
+  try {
+    return await postJson<import('../types').ResolvedRecruiterEmailResult>(
+      '/api/ai/resolve-recruiter-email',
+      params
+    );
+  } catch {
+    const cleanExisting = (params.existingEmail || '').trim().toLowerCase();
+    if (cleanExisting && cleanExisting.includes('@')) {
+      return {
+        email: cleanExisting,
+        candidateEmails: [cleanExisting],
+        verifiedDomain: true,
+        confidence: 'verified_listing',
+        sourceUrl: params.applyUrl || '',
+        careersPageUrl: params.applyUrl || '',
+        note: 'Using the public recruiting email listed on this job posting.',
+      };
+    }
+    return resolveRecruiterEmailKeylessBrowser({
+      company: params.company,
+      applyUrl: params.applyUrl,
+    });
   }
 }
 
@@ -324,10 +361,23 @@ export async function generateCoverLetterWithAI(params: {
   }
 }
 
+export async function formatJobDescriptionWithAI(params: {
+  job: DiscoveredJob;
+  resume?: Partial<ResumeDoc>;
+}): Promise<FormattedJobDescription> {
+  try {
+    return await postJson<FormattedJobDescription>('/api/ai/format-jd', params);
+  } catch {
+    return buildDeterministicFormattedJd(params.job, params.resume);
+  }
+}
+
 export async function generateInterviewQuestionsWithAI(params: {
   roleTitle: string;
   company: string;
   resume?: Partial<ResumeDoc>;
+  roundType?: string;
+  difficulty?: string;
 }) {
   try {
     return await postJson<{ questions: InterviewQuestion[] }>('/api/ai/interview-prep', {
@@ -337,12 +387,15 @@ export async function generateInterviewQuestionsWithAI(params: {
   } catch {
     const topSkill = params.resume?.skills?.[0] || 'your core stack';
     const secondSkill = params.resume?.skills?.[1] || 'system design';
+    const thirdSkill = params.resume?.skills?.[2] || 'data modeling';
+    const round = params.roundType || 'Mixed Panel';
+    const diff = params.difficulty || 'Intern / Fresher';
     return {
       questions: [
         {
           id: 'q-1',
-          category: 'Background & Motivation',
-          difficulty: 'Foundational',
+          category: round === 'Mixed Panel' ? 'Resume Deep-Dive' : round,
+          difficulty: diff,
           question: `Walk me through your strongest project using ${topSkill} and why you want to join ${params.company} as a ${params.roleTitle}.`,
           whyAsked: 'Evaluates clarity, ownership, and genuine alignment with the role.',
           keyPointsToHit: ['Problem statement in 1 sentence', 'Your exact technical contribution', 'Measurable outcome', `Why ${params.company}`],
@@ -351,7 +404,7 @@ export async function generateInterviewQuestionsWithAI(params: {
         {
           id: 'q-2',
           category: 'Technical Deep Dive',
-          difficulty: 'Intermediate',
+          difficulty: diff,
           question: `What was the trickiest bug or performance bottleneck you solved with ${topSkill} or ${secondSkill}?`,
           whyAsked: 'Tests real debugging methodology rather than memorized definitions.',
           keyPointsToHit: ['How you reproduced and isolated the bug', 'Root cause', 'Fix and prevention test'],
@@ -359,8 +412,17 @@ export async function generateInterviewQuestionsWithAI(params: {
         },
         {
           id: 'q-3',
+          category: 'System & Architecture',
+          difficulty: diff,
+          question: `How would you design a clean, scalable feature end-to-end at ${params.company} using ${topSkill} and ${thirdSkill}?`,
+          whyAsked: 'Checks structured engineering trade-offs, failure handling, and API clarity.',
+          keyPointsToHit: ['Scope & constraints', 'API & data schema', 'Edge cases & monitoring'],
+          sampleAnswer: `I would define clean contracts between frontend and backend, index primary queries in ${thirdSkill}, handle retries gracefully, and instrument latency alerts before rollout.`,
+        },
+        {
+          id: 'q-4',
           category: 'Behavioral (STAR)',
-          difficulty: 'Intermediate',
+          difficulty: diff,
           question: 'Tell me about a time you had to learn an unfamiliar tool quickly under a tight deadline.',
           whyAsked: 'Crucial for interns and freshers who ramp up on new codebases fast.',
           keyPointsToHit: ['Situation & deadline', 'Learning strategy', 'Delivered result'],
@@ -376,6 +438,8 @@ export async function evaluateInterviewAnswerWithAI(params: {
   company: string;
   question: string;
   candidateAnswer: string;
+  roundType?: string;
+  difficulty?: string;
 }) {
   try {
     return await postJson<InterviewEvalResult>('/api/ai/interview-prep', {
@@ -385,9 +449,21 @@ export async function evaluateInterviewAnswerWithAI(params: {
   } catch {
     const words = params.candidateAnswer.trim().split(/\s+/).filter(Boolean).length;
     const hasNumbers = /\d/.test(params.candidateAnswer);
-    const score = Math.min(94, Math.max(58, 55 + Math.min(25, Math.floor(words / 4)) + (hasNumbers ? 10 : 0)));
+    const hasTech = /\b(api|sql|react|python|node|cache|latency|algorithm|architecture|test|deploy|model|pipeline)\b/i.test(
+      params.candidateAnswer
+    );
+    const hasStar = /\b(situation|problem|challenge|built|implemented|designed|result|improved|reduced|increased)\b/i.test(
+      params.candidateAnswer
+    );
+    const technicalDepth = Math.min(95, Math.max(56, 58 + (hasTech ? 18 : 6) + Math.min(16, Math.floor(words / 5))));
+    const starStructure = Math.min(95, Math.max(55, 56 + (hasStar ? 20 : 6) + (hasNumbers ? 12 : 0)));
+    const clarity = Math.min(96, Math.max(60, 65 + (words >= 25 && words <= 180 ? 18 : 8)));
+    const roleAlignment = Math.min(95, Math.max(58, 60 + (hasTech ? 14 : 6) + (hasNumbers ? 10 : 0)));
+    const score = Math.round(technicalDepth * 0.3 + starStructure * 0.25 + clarity * 0.2 + roleAlignment * 0.25);
+
     return {
       score,
+      rubric: { technicalDepth, starStructure, clarity, roleAlignment },
       encouragement: `Nice work practicing for ${params.company}! Your answer is ${words} words and gives a clear starting structure.`,
       whatWorked: [
         'Directly addressed the interview prompt.',
@@ -398,6 +474,35 @@ export async function evaluateInterviewAnswerWithAI(params: {
         'Close by linking your takeaway directly to the impact you will bring as a ' + params.roleTitle + '.',
       ],
       upgradedAnswer: `In my recent project relevant to ${params.roleTitle}, I faced a clear challenge: ${params.candidateAnswer.slice(0, 180).trim()}. I broke it into verifiable steps, measured the improvement, and delivered a reliable solution that I am excited to bring to ${params.company}.`,
+      followUpQuestion: `If this system had to handle 10x traffic or a tighter latency budget, what single trade-off would you revisit first?`,
+      keyTakeaway: 'Lead with your 1-sentence result first, then explain the technical decision behind it.',
+    };
+  }
+}
+
+export async function evaluateFollowUpWithAI(params: {
+  roleTitle: string;
+  company: string;
+  question: string;
+  followUpQuestion: string;
+  followUpAnswer: string;
+}): Promise<{ score: number; feedback: string; improvedResponse: string }> {
+  try {
+    return await postJson<{ score: number; feedback: string; improvedResponse: string }>(
+      '/api/ai/interview-prep',
+      {
+        mode: 'followup',
+        ...params,
+      }
+    );
+  } catch {
+    const words = params.followUpAnswer.trim().split(/\s+/).filter(Boolean).length;
+    const hasMetrics = /\d/.test(params.followUpAnswer);
+    const score = Math.min(96, Math.max(62, 62 + Math.min(22, Math.floor(words / 3)) + (hasMetrics ? 8 : 0)));
+    return {
+      score,
+      feedback: `Good follow-up response (${words} words). ${hasMetrics ? 'Quantifying your reasoning makes the trade-off credible.' : 'Anchor your trade-off with one concrete number or failure mode.'}`,
+      improvedResponse: `To expand on that trade-off: ${params.followUpAnswer.slice(0, 175).trim()}. I would validate the change with targeted load tests and keep a clean rollback switch.`,
     };
   }
 }

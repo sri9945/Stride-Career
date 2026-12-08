@@ -9,10 +9,16 @@ import { WebSocketServer, WebSocket } from 'ws';
 import { GoogleGenAI, Modality, ThinkingLevel, Type } from '@google/genai';
 import type { LiveServerMessage } from '@google/genai';
 import {
+  enrichTopJobsWithEmails,
   fetchKeylessCourses,
   fetchKeylessHiringHubs,
   fetchLiveKeylessJobs,
+  isValidPublicRecruiterEmail,
+  resolveRecruiterEmailLive,
+  verifyEmailDomainHasMx,
+  type KeylessJobItem,
 } from './serverKeyless.ts';
+import type { LearningSignalsPayload, RawResearchJob } from './src/lib/matchingEngine.ts';
 
 const PORT = Number(process.env.PORT) || 3000;
 const isProd = process.env.NODE_ENV === 'production';
@@ -52,6 +58,22 @@ function getAiClient() {
   }
   return new GoogleGenAI({
     apiKey,
+    httpOptions: {
+      headers: {
+        'User-Agent': 'aistudio-build',
+      },
+    },
+  });
+}
+
+function getV1BetaAiClient() {
+  const apiKey = process.env.GEMINI_API_KEY;
+  if (!apiKey) {
+    throw new Error('AI service configuration is currently unavailable. Please try again shortly.');
+  }
+  return new GoogleGenAI({
+    apiKey,
+    apiVersion: 'v1beta',
     httpOptions: {
       headers: {
         'User-Agent': 'aistudio-build',
@@ -535,9 +557,376 @@ Return strictly valid JSON with:
   }
 });
 
-// 3. Keyless-First Live Eligible Job & Internship Discovery
-// Aggregates 6 real keyless public job APIs (Remotive, Arbeitnow, Jobicy, Himalayas, Remote OK, Y Combinator/HN)
-// Zero API keys needed, zero Gemini Search Grounding quota consumed, instant HTTP 200.
+function vectorCosineSimilarity(a: number[], b: number[]): number {
+  if (!a.length || a.length !== b.length) return 0;
+  let dot = 0;
+  let na = 0;
+  let nb = 0;
+  for (let i = 0; i < a.length; i++) {
+    dot += a[i] * b[i];
+    na += a[i] * a[i];
+    nb += b[i] * b[i];
+  }
+  if (na === 0 || nb === 0) return 0;
+  return dot / (Math.sqrt(na) * Math.sqrt(nb));
+}
+
+function extractJsonArrayFromGroundedText(text: string): Array<Record<string, unknown>> {
+  const fenced = text.match(/```(?:json)?\s*([\s\S]*?)```/i);
+  const candidate = fenced ? fenced[1].trim() : text.trim();
+  const start = candidate.indexOf('[');
+  const end = candidate.lastIndexOf(']');
+  if (start === -1 || end <= start) return [];
+  try {
+    const parsed = JSON.parse(candidate.slice(start, end + 1));
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
+function extractJsonObjectFromGroundedText(text: string): Record<string, unknown> | null {
+  const fenced = text.match(/```(?:json)?\s*([\s\S]*?)```/i);
+  const candidate = fenced ? fenced[1].trim() : text.trim();
+  const start = candidate.indexOf('{');
+  const end = candidate.lastIndexOf('}');
+  if (start === -1 || end <= start) return null;
+  try {
+    const parsed = JSON.parse(candidate.slice(start, end + 1));
+    return parsed && typeof parsed === 'object' ? (parsed as Record<string, unknown>) : null;
+  } catch {
+    return null;
+  }
+}
+
+async function discoverGroundedJobsWithGemini(params: {
+  query: string;
+  roleType: string;
+  location: string;
+  skills: string[];
+  portals: string[];
+  experienceLevel: string;
+  includeCollegeInternships: boolean;
+  includeFresherRoles: boolean;
+}): Promise<RawResearchJob[]> {
+  if (!process.env.GEMINI_API_KEY) return [];
+  try {
+    const ai = getAiClient();
+    const portalSample = (params.portals || []).slice(0, 8).join(', ') || 'Internshala, Unstop, Naukri, LinkedIn, Wellfound, AICTE';
+    const prompt = `Search the web for 6 real, currently active job or internship openings matching this candidate:
+- Target Role / Stack: ${params.query || 'Software Engineering'}
+- Preferred Location: ${params.location || 'India / Remote'}
+- Experience Stage: ${params.experienceLevel || 'Student / Intern'}
+- Include College Internships: ${params.includeCollegeInternships ? 'Yes' : 'No'}
+- Include Fresher (0-1 yr) Jobs: ${params.includeFresherRoles ? 'Yes' : 'No'}
+- Role Filter: ${params.roleType || 'Internships & Fresher Jobs'}
+- Core Skills: ${(params.skills || []).slice(0, 10).join(', ')}
+- Preferred Portals: ${portalSample}
+
+STRICT RULES:
+1. Return ONLY real, currently active roles strictly matching the candidate's domain and experience level (NO senior/director/5+ yr roles, NO unrelated sales/accounting roles).
+2. Prefer openings in ${params.location || 'India / Remote'} (or truly global remote open to India).
+3. Include the exact official listing URL (applyUrl) and ONLY include applyEmail if a genuine public recruiting/careers email is publicly listed for that company or posting (otherwise empty string "").
+4. Output ONLY a valid JSON array inside a \`\`\`json code fence with objects having keys:
+roleTitle, company, portalName, roleType, location, stipendOrSalary, applyUrl, applyEmail, descriptionText, tags (string array), deadlineIso.`;
+
+    const response = await Promise.race([
+      ai.models.generateContent({
+        model: 'gemini-4-hydrogen',
+        contents: prompt,
+        config: {
+          tools: [{ googleSearch: {} }],
+        },
+      }),
+      new Promise<never>((_, reject) => setTimeout(() => reject(new Error('grounded_search_timeout')), 14500)),
+    ]);
+
+    const rawList = extractJsonArrayFromGroundedText(response.text || '');
+    const groundingChunks =
+      (
+        response.candidates?.[0]?.groundingMetadata?.groundingChunks as
+          | Array<{ web?: { uri?: string; title?: string } }>
+          | undefined
+      ) ?? [];
+    const fallbackChunk = groundingChunks.find((c) => c.web?.uri);
+
+    const out: RawResearchJob[] = [];
+    for (const item of rawList.slice(0, 8)) {
+      const roleTitle = String(item.roleTitle || '').trim();
+      const company = String(item.company || '').trim();
+      const applyUrl = String(item.applyUrl || '').trim();
+      if (!roleTitle || !company || !/^https?:\/\//i.test(applyUrl)) continue;
+      const rawEmail = String(item.applyEmail || '').trim().toLowerCase();
+      const cleanEmail = isValidPublicRecruiterEmail(rawEmail) ? rawEmail : '';
+      out.push({
+        roleTitle: roleTitle.slice(0, 140),
+        company: company.slice(0, 100),
+        portalName: String(item.portalName || 'Web Research').trim().slice(0, 60),
+        rawType: String(item.roleType || params.roleType || '').trim(),
+        rawSeniority: params.experienceLevel || '',
+        location: String(item.location || params.location || 'Remote').trim().slice(0, 90),
+        stipendOrSalary: String(item.stipendOrSalary || 'Not disclosed').trim().slice(0, 70),
+        applyUrl,
+        applyEmail: cleanEmail,
+        descriptionText: String(item.descriptionText || `${roleTitle} at ${company}`).slice(0, 1600),
+        tags: Array.isArray(item.tags) ? item.tags.map((t) => String(t)).slice(0, 8) : [],
+        deadlineIso: String(item.deadlineIso || '').slice(0, 20),
+        sourceUri: fallbackChunk?.web?.uri || applyUrl,
+        sourceTitle: fallbackChunk?.web?.title || `Live Web Search — ${company}`,
+      });
+    }
+    return out;
+  } catch {
+    return [];
+  }
+}
+
+async function enhanceJobsWithEmbeddingsAndResearchAI(params: {
+  jobs: KeylessJobItem[];
+  query: string;
+  location: string;
+  experienceLevel: string;
+  includeCollegeInternships?: boolean;
+  includeFresherRoles?: boolean;
+  skills: string[];
+  resume?: Record<string, unknown>;
+  learningSignals?: LearningSignalsPayload;
+}): Promise<{ jobs: KeylessJobItem[]; embeddingsUsed: boolean; aiReranked: boolean }> {
+  if (!process.env.GEMINI_API_KEY || params.jobs.length === 0) {
+    return { jobs: params.jobs, embeddingsUsed: false, aiReranked: false };
+  }
+
+  const ai = getAiClient();
+  const topCandidates = params.jobs.slice(0, 16);
+  let embeddingsUsed = false;
+  let aiReranked = false;
+
+  const topLikedSkills = Object.entries(params.learningSignals?.skillWeights ?? {})
+    .filter(([, w]) => w >= 0.4)
+    .sort((a, b) => b[1] - a[1])
+    .slice(0, 6)
+    .map(([k]) => k);
+
+  const avoidedTokens = Object.entries(params.learningSignals?.titleTokenWeights ?? {})
+    .filter(([, w]) => w <= -0.4)
+    .sort((a, b) => a[1] - b[1])
+    .slice(0, 6)
+    .map(([k]) => k);
+
+  const candidateProfileDoc = [
+    `Target Role: ${params.query || String(params.resume?.headline || '')}`,
+    `Experience Stage: ${params.experienceLevel || 'Student / Intern'}`,
+    `Open to College Internships: ${params.includeCollegeInternships !== false ? 'Yes' : 'No'}`,
+    `Open to Fresher / Entry-Level / Junior Full-Time Roles: ${params.includeFresherRoles !== false ? 'Yes' : 'No'}`,
+    `Preferred Location: ${params.location || 'India / Remote'}`,
+    `Core Skills: ${params.skills.join(', ')}`,
+    params.resume?.summary ? `Summary: ${String(params.resume.summary).slice(0, 450)}` : '',
+    params.resume?.projectsText ? `Projects: ${String(params.resume.projectsText).slice(0, 500)}` : '',
+    params.resume?.experienceText ? `Experience: ${String(params.resume.experienceText).slice(0, 500)}` : '',
+    topLikedSkills.length > 0 ? `User Preferred Topics (Learned): ${topLikedSkills.join(', ')}` : '',
+  ]
+    .filter(Boolean)
+    .join('\n');
+
+  // Stage 2A: Dense semantic vector matching via gemini-embedding-2
+  const semanticScores = new Map<number, number>();
+  try {
+    const jobDocs = topCandidates.map(
+      (j) =>
+        `${j.roleTitle} at ${j.company} (${j.roleType}, ${j.location}). Track: ${j.matchDomain}. Skills: ${j.requiredSkills.join(', ')}. ${j.eligibilitySummary} ${j.matchReason}`
+    );
+    const embedRes = await Promise.race([
+      ai.models.embedContent({
+        model: 'gemini-embedding-2',
+        contents: [candidateProfileDoc, ...jobDocs],
+      }),
+      new Promise<never>((_, reject) => setTimeout(() => reject(new Error('embed_timeout')), 9000)),
+    ]);
+
+    const vectors = embedRes.embeddings ?? [];
+    const candidateVec = vectors[0]?.values ?? [];
+    if (candidateVec.length > 0 && vectors.length === topCandidates.length + 1) {
+      embeddingsUsed = true;
+      for (let i = 0; i < topCandidates.length; i++) {
+        const jVec = vectors[i + 1]?.values ?? [];
+        const cos = vectorCosineSimilarity(candidateVec, jVec);
+        // Typical cosine range for gemini-embedding-2 text pairs is 0.45–0.85 -> map cleanly to 35–98
+        const scaled = Math.max(35, Math.min(98, Math.round(((cos - 0.36) / 0.48) * 63 + 35)));
+        semanticScores.set(i, scaled);
+      }
+    }
+  } catch {
+    embeddingsUsed = false;
+  }
+
+  // Stage 2B: Structured Research AI Reranker & Balanced Aptness Filter
+  let workingJobs: KeylessJobItem[] = topCandidates.map((j, idx) => ({
+    ...j,
+    semanticScore: semanticScores.get(idx),
+  }));
+
+  try {
+    const compactListings = workingJobs.map((j, idx) => ({
+      idx,
+      roleTitle: j.roleTitle,
+      company: j.company,
+      roleType: j.roleType,
+      location: j.location,
+      portal: j.portalName,
+      domain: j.matchDomain,
+      skills: j.requiredSkills.slice(0, 6),
+      hasDirectEmail: Boolean(j.applyEmail),
+      ontologyScore: j.eligibilityScore,
+      semanticScore: j.semanticScore ?? null,
+    }));
+
+    const rerankPrompt = `You are a research-grade career matching model evaluating job aptness for a candidate.
+
+CANDIDATE PROFILE:
+${candidateProfileDoc}
+${avoidedTokens.length > 0 ? `User Previously Dismissed / Avoids: ${avoidedTokens.join(', ')}` : ''}
+
+CANDIDATE JOB LISTINGS (JSON):
+${JSON.stringify(compactListings)}
+
+TASK:
+Evaluate EVERY listing for role aptness, domain alignment, experience suitability, and location feasibility:
+- KEEP (keep=true) all genuinely domain-aligned openings (including Remote / Worldwide / Global / APAC / India roles AND both Internships and early-career/fresher/junior/general engineering roles if Open to Fresher Roles is Yes).
+- Set keep=false ONLY for clear mismatches: wrong career domain (e.g., Sales/HR/Accounting for a software engineer), strict Senior/Staff/Principal/Director/5+ yr roles, or strict US/EU-only geo-locked roles when candidate is in India.
+- Score aiMatchScore honestly from 0 to 100 (85+ for strong direct skill & track fits, 68-84 for solid adjacent/remote fits).
+- Write a sharp, specific 1-sentence matchReason citing concrete skill/project overlap from the candidate profile.
+- Return exact matchedSkills (from candidate's skills) and missingSkills (top 2 concrete skills to mention).`;
+
+    const aiRes = await Promise.race([
+      generateWithModelPool(
+        ai,
+        {
+          contents: rerankPrompt,
+          config: {
+            responseMimeType: 'application/json',
+            responseSchema: {
+              type: Type.OBJECT,
+              properties: {
+                evaluations: {
+                  type: Type.ARRAY,
+                  items: {
+                    type: Type.OBJECT,
+                    properties: {
+                      idx: { type: Type.INTEGER },
+                      keep: { type: Type.BOOLEAN },
+                      aiMatchScore: { type: Type.INTEGER },
+                      matchReason: { type: Type.STRING },
+                      matchedSkills: { type: Type.ARRAY, items: { type: Type.STRING } },
+                      missingSkills: { type: Type.ARRAY, items: { type: Type.STRING } },
+                    },
+                    required: ['idx', 'keep', 'aiMatchScore', 'matchReason'],
+                  },
+                },
+              },
+              required: ['evaluations'],
+            },
+          },
+        },
+        ['gemini-3.1-flash-lite', 'gemini-4-hydrogen'],
+        ThinkingLevel.LOW
+      ),
+      new Promise<never>((_, reject) => setTimeout(() => reject(new Error('rerank_timeout')), 8500)),
+    ]);
+
+    const parsed = JSON.parse((aiRes.text ?? '{}').trim()) as {
+      evaluations?: Array<{
+        idx: number;
+        keep: boolean;
+        aiMatchScore: number;
+        matchReason: string;
+        matchedSkills?: string[];
+        missingSkills?: string[];
+      }>;
+    };
+
+    if (Array.isArray(parsed.evaluations) && parsed.evaluations.length > 0) {
+      aiReranked = true;
+      const evalMap = new Map(parsed.evaluations.map((e) => [e.idx, e]));
+      const reranked: KeylessJobItem[] = [];
+      const softBackfill: KeylessJobItem[] = [];
+
+      for (let i = 0; i < workingJobs.length; i++) {
+        const job = workingJobs[i];
+        const ev = evalMap.get(i);
+        const aiScore = ev ? Math.max(0, Math.min(100, Number(ev.aiMatchScore) || job.eligibilityScore)) : job.eligibilityScore;
+        const semScore = job.semanticScore ?? aiScore;
+        const blended = Math.max(
+          45,
+          Math.min(
+            98,
+            Math.round(aiScore * 0.42 + semScore * 0.28 + job.eligibilityScore * 0.3 + (job.learningBoost || 0) * 0.4)
+          )
+        );
+
+        const enrichedItem: KeylessJobItem = {
+          ...job,
+          eligibilityScore: blended,
+          matchReason: ev?.matchReason?.trim() || job.matchReason,
+          matchedSkills:
+            Array.isArray(ev?.matchedSkills) && ev!.matchedSkills.length > 0
+              ? ev!.matchedSkills.slice(0, 6)
+              : job.matchedSkills,
+          missingSkills:
+            Array.isArray(ev?.missingSkills) && ev!.missingSkills.length > 0
+              ? ev!.missingSkills.slice(0, 3)
+              : job.missingSkills,
+        };
+
+        if (ev && !ev.keep) {
+          // Only retain as soft backfill if it actually had strong ontology skill overlap & isn't a zero-fit rejection
+          if (aiScore >= 52 && job.eligibilityScore >= 64 && job.matchedSkills.length > 0) {
+            softBackfill.push(enrichedItem);
+          }
+          continue;
+        }
+
+        if (blended < 52) continue;
+        reranked.push(enrichedItem);
+      }
+
+      // Ensure a well-populated, apt shortlist if strict pass kept very few
+      if (reranked.length < 6 && softBackfill.length > 0) {
+        softBackfill.sort((a, b) => b.eligibilityScore - a.eligibilityScore);
+        for (const item of softBackfill) {
+          if (reranked.length >= 8) break;
+          reranked.push(item);
+        }
+      }
+
+      if (reranked.length > 0) {
+        reranked.sort((a, b) => {
+          const emailBonusA = a.applyEmail ? 2 : 0;
+          const emailBonusB = b.applyEmail ? 2 : 0;
+          return b.eligibilityScore + emailBonusB - (a.eligibilityScore + emailBonusA);
+        });
+        workingJobs = reranked;
+      }
+    }
+  } catch {
+    // If reranker fails or times out, still apply embedding blend if available
+    if (embeddingsUsed) {
+      workingJobs = workingJobs
+        .map((j) => ({
+          ...j,
+          eligibilityScore:
+            typeof j.semanticScore === 'number'
+              ? Math.max(45, Math.min(98, Math.round(j.eligibilityScore * 0.6 + j.semanticScore * 0.4)))
+              : j.eligibilityScore,
+        }))
+        .sort((a, b) => b.eligibilityScore - a.eligibilityScore);
+    }
+  }
+
+  return { jobs: workingJobs.slice(0, 12), embeddingsUsed, aiReranked };
+}
+
+// 3. Research-Grade Hybrid Job Discovery (Targeted Live Feeds + Google Search Grounding +
+//    Gemini Embedding-2 + AI Reranker + Adaptive Learning + Live Recruiter Email Enrichment)
 app.post('/api/ai/discover-jobs', async (req, res) => {
   try {
     const {
@@ -545,29 +934,406 @@ app.post('/api/ai/discover-jobs', async (req, res) => {
       roleType,
       location,
       skills,
+      portals,
       resume,
       experienceLevel,
       includeCollegeInternships = true,
       includeFresherRoles = true,
+      learningSignals,
     } = req.body ?? {};
 
-    const result = await fetchLiveKeylessJobs({
+    const cleanSkills = Array.isArray(skills) ? skills.map((s) => String(s)) : [];
+    const cleanPortals = Array.isArray(portals) ? portals.map((p) => String(p)) : [];
+
+    // Run Google Search grounded live discovery in parallel with keyless multi-board retrieval
+    const [groundedRaw, keylessBase] = await Promise.all([
+      discoverGroundedJobsWithGemini({
+        query: String(query || ''),
+        roleType: String(roleType || ''),
+        location: String(location || ''),
+        skills: cleanSkills,
+        portals: cleanPortals,
+        experienceLevel: String(experienceLevel || 'Student / Intern'),
+        includeCollegeInternships: Boolean(includeCollegeInternships),
+        includeFresherRoles: Boolean(includeFresherRoles),
+      }),
+      fetchLiveKeylessJobs({
+        query: String(query || ''),
+        roleType: String(roleType || ''),
+        location: String(location || ''),
+        skills: cleanSkills,
+        resume,
+        experienceLevel: String(experienceLevel || ''),
+        includeCollegeInternships: Boolean(includeCollegeInternships),
+        includeFresherRoles: Boolean(includeFresherRoles),
+        learningSignals: learningSignals as LearningSignalsPayload | undefined,
+        limit: 18,
+      }),
+    ]);
+
+    // If grounded web search returned real openings, merge & rank everything through the same strict research engine
+    const stage1 =
+      groundedRaw.length > 0
+        ? await fetchLiveKeylessJobs({
+            query: String(query || ''),
+            roleType: String(roleType || ''),
+            location: String(location || ''),
+            skills: cleanSkills,
+            resume,
+            experienceLevel: String(experienceLevel || ''),
+            includeCollegeInternships: Boolean(includeCollegeInternships),
+            includeFresherRoles: Boolean(includeFresherRoles),
+            learningSignals: learningSignals as LearningSignalsPayload | undefined,
+            extraRawJobs: groundedRaw,
+            limit: 18,
+          })
+        : keylessBase;
+
+    // Stage 2: Gemini Embedding-2 semantic matching + Research AI aptness reranker
+    const enhanced = await enhanceJobsWithEmbeddingsAndResearchAI({
+      jobs: stage1.jobs,
       query: String(query || ''),
-      roleType: String(roleType || ''),
       location: String(location || ''),
-      skills: Array.isArray(skills) ? skills : [],
-      resume,
-      experienceLevel: String(experienceLevel || ''),
+      experienceLevel: String(experienceLevel || 'Student / Intern'),
       includeCollegeInternships: Boolean(includeCollegeInternships),
       includeFresherRoles: Boolean(includeFresherRoles),
+      skills: cleanSkills,
+      resume,
+      learningSignals: learningSignals as LearningSignalsPayload | undefined,
     });
 
+    // Stage 3: Enrich top matches in parallel with verified recruiter/careers emails
+    const enrichedJobs = await enrichTopJobsWithEmails(enhanced.jobs, 8);
+    const directEmailCount = enrichedJobs.filter((j) => Boolean(j.applyEmail)).length;
+
+    const engineLabel =
+      enhanced.embeddingsUsed && enhanced.aiReranked
+        ? 'Gemini Embedding-2 + Research AI Reranker + Adaptive Learner'
+        : enhanced.aiReranked
+          ? 'Research AI Reranker + Career Ontology + Adaptive Learner'
+          : enhanced.embeddingsUsed
+            ? 'Gemini Embedding-2 + Career Ontology + Adaptive Learner'
+            : 'Research Career Ontology + Adaptive Learner';
+
+    const internCount = enrichedJobs.filter((j) => j.roleType === 'Internship').length;
+    const fresherCount = enrichedJobs.length - internCount;
+
+    const summaryNote =
+      enrichedJobs.length > 0
+        ? `**${engineLabel} (${stage1.candidatePrimaryDomain}):** Screened **${stage1.rawCount} live openings**, filtered out **${stage1.filteredOutCount} mismatches**, and verified **${enrichedJobs.length} apt roles** (${internCount} internship${internCount === 1 ? '' : 's'}, ${fresherCount} fresher/entry-level, **${directEmailCount} with verified recruiter email**).`
+        : stage1.summaryNote;
+
     res.json({
-      jobs: result.jobs,
-      summaryNote: result.summaryNote,
-      rawMarkdown: result.summaryNote,
-      sources: result.sources,
+      jobs: enrichedJobs,
+      summaryNote,
+      rawMarkdown: summaryNote,
+      sources: stage1.sources,
+      matchingMeta: {
+        engine: engineLabel,
+        primaryDomain: stage1.candidatePrimaryDomain,
+        filteredOutCount: stage1.filteredOutCount,
+        learningActive: stage1.learningActive,
+        embeddingsUsed: enhanced.embeddingsUsed,
+        aiReranked: enhanced.aiReranked,
+        directEmailCount,
+      },
     });
+  } catch (err) {
+    sendApiError(res, err);
+  }
+});
+
+// 3b. Live Recruiter / Careers Email Research & MX Verification Endpoint
+app.post('/api/ai/resolve-recruiter-email', async (req, res) => {
+  try {
+    const { company, roleTitle, applyUrl, portalName, existingEmail } = req.body ?? {};
+    const safeCompany = String(company || '').trim();
+    const safeRole = String(roleTitle || '').trim();
+    const safeUrl = String(applyUrl || '').trim();
+
+    if (!safeCompany && !safeUrl) {
+      res.status(400).json({ error: 'Company name or job URL is required to fetch recruiter email.' });
+      return;
+    }
+
+    // Step 1: Direct live crawl of job listing + company /careers /jobs /contact + DNS MX verification
+    const crawled = await resolveRecruiterEmailLive({
+      company: safeCompany,
+      roleTitle: safeRole,
+      applyUrl: safeUrl,
+      portalName: String(portalName || ''),
+      existingEmail: String(existingEmail || ''),
+    });
+
+    if (crawled.email) {
+      res.json(crawled);
+      return;
+    }
+
+    // Step 2: Gemini Google Search Grounding to find publicly listed official careers / HR / recruiting email
+    if (process.env.GEMINI_API_KEY && safeCompany) {
+      try {
+        const ai = getAiClient();
+        const searchPrompt = `Find the official publicly listed recruiting, careers, or HR contact email address for "${safeCompany}"${safeRole ? ` (for "${safeRole}")` : ''}.
+Official listing URL (if helpful): ${safeUrl || 'N/A'}
+
+STRICT RULES:
+1. ONLY return an email address that actually appears publicly on ${safeCompany}'s official website, careers page, LinkedIn/AngelList/YC listing, or verified press/contact page.
+2. NEVER guess or fabricate an email if none is publicly published — if ${safeCompany} only uses an online ATS form, return empty string "" for email and provide their official careersPageUrl.
+3. Prefer careers@, jobs@, hr@, recruiting@, talent@, hiring@, internships@, or founders@ over support/billing addresses.
+4. Return ONLY a valid JSON object inside a \`\`\`json fence with keys:
+{ "email": "", "candidateEmails": [], "sourceUrl": "", "careersPageUrl": "", "note": "" }`;
+
+        const aiRes = await Promise.race([
+          ai.models.generateContent({
+            model: 'gemini-4-hydrogen',
+            contents: searchPrompt,
+            config: {
+              tools: [{ googleSearch: {} }],
+            },
+          }),
+          new Promise<never>((_, reject) => setTimeout(() => reject(new Error('email_search_timeout')), 13500)),
+        ]);
+
+        const rawText = aiRes.text || '';
+        const obj = extractJsonObjectFromGroundedText(rawText);
+        const regexEmails = rawText.match(/[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,14}/g) ?? [];
+        const rawCandidates = [
+          String(obj?.email || '').trim().toLowerCase(),
+          ...(Array.isArray(obj?.candidateEmails)
+            ? obj!.candidateEmails.map((e) => String(e || '').trim().toLowerCase())
+            : []),
+          ...regexEmails.map((e) => e.trim().toLowerCase()),
+        ].filter((e) => isValidPublicRecruiterEmail(e));
+
+        const uniqueValid = Array.from(new Set(rawCandidates));
+        for (const candidate of uniqueValid.slice(0, 4)) {
+          if (await verifyEmailDomainHasMx(candidate)) {
+            const chunks =
+              (
+                aiRes.candidates?.[0]?.groundingMetadata?.groundingChunks as
+                  | Array<{ web?: { uri?: string } }>
+                  | undefined
+              ) ?? [];
+            const verifiedSource =
+              String(obj?.sourceUrl || '').trim() ||
+              chunks.find((c) => c.web?.uri)?.web?.uri ||
+              crawled.careersPageUrl;
+            res.json({
+              email: candidate,
+              candidateEmails: uniqueValid.slice(0, 4),
+              verifiedDomain: true,
+              confidence: 'verified_web_search',
+              sourceUrl: verifiedSource,
+              careersPageUrl: String(obj?.careersPageUrl || '').trim() || crawled.careersPageUrl || safeUrl,
+              note:
+                String(obj?.note || '').trim() ||
+                `Verified public recruiting email (${candidate}) via web research & MX domain check.`,
+            });
+            return;
+          }
+        }
+
+        if (obj?.careersPageUrl && typeof obj.careersPageUrl === 'string') {
+          res.json({
+            ...crawled,
+            careersPageUrl: obj.careersPageUrl.trim() || crawled.careersPageUrl,
+            note:
+              String(obj.note || '').trim() ||
+              `${safeCompany} accepts applications exclusively through their official careers portal (no public HR email listed).`,
+          });
+          return;
+        }
+      } catch {
+        // Fall through cleanly to crawled result
+      }
+    }
+
+    res.json(crawled);
+  } catch (err) {
+    sendApiError(res, err);
+  }
+});
+
+// 3c. Executive Job Description Formatter (AI-enhanced with deterministic fallback)
+app.post('/api/ai/format-jd', async (req, res) => {
+  try {
+    const { job, resume } = req.body ?? {};
+    if (!job || !job.roleTitle) {
+      res.status(400).json({ error: 'Job details are required to format a job description.' });
+      return;
+    }
+
+    const cacheKey = makeCacheKey('format-jd', {
+      roleTitle: job.roleTitle,
+      company: job.company,
+      portalName: job.portalName,
+      descPrefix: String(job.descriptionText || '').slice(0, 600),
+      resumeSkills: Array.isArray(resume?.skills) ? resume.skills.slice(0, 6) : [],
+    });
+    const cached = getCachedResponse(cacheKey);
+    if (cached) {
+      res.json(cached);
+      return;
+    }
+
+    const matchedSkills = Array.isArray(job.matchedSkills) ? job.matchedSkills.slice(0, 8) : [];
+    const missingSkills = Array.isArray(job.missingSkills) ? job.missingSkills.slice(0, 5) : [];
+    const requiredSkills = Array.isArray(job.requiredSkills) ? job.requiredSkills.slice(0, 8) : [];
+    const rawDesc = String(job.descriptionText || '').trim();
+
+    if (process.env.GEMINI_API_KEY) {
+      try {
+        const ai = getAiClient();
+        const prompt = `Format the following job listing into a crisp, publication-grade executive Job Description for a candidate.
+Role: ${job.roleTitle}
+Company: ${job.company || 'Employer'}
+Portal: ${job.portalName || 'Job Board'}
+Type: ${job.roleType || 'Full-Time'}
+Location: ${job.location || 'Remote / Flexible'}
+Compensation: ${job.stipendOrSalary || 'Not disclosed'}
+Listing Skills: ${requiredSkills.join(', ')}
+Candidate Matched Skills: ${matchedSkills.join(', ')}
+Candidate Missing/Bonus Skills: ${missingSkills.join(', ')}
+Candidate Resume Headline: ${resume?.headline || ''}
+
+Raw Job Description Text:
+${rawDesc.slice(0, 2400) || `Role opening for ${job.roleTitle} at ${job.company}. ${job.matchReason || ''}`}
+
+RULES:
+- Do NOT invent fake perks, salaries, or requirements not implied by the role/description.
+- Write clean, readable, concise bullet points suitable for an executive A4 PDF brief.
+- Return JSON with keys: overview, responsibilities (4-6 bullets), requirements (4-6 bullets), niceToHave (2-4 bullets), benefitsAndPerks (2-4 bullets), eligibilityNotes, applicationTips (3 tailored tips referencing the candidate's matched/missing skills).`;
+
+        const response = await generateWithModelPool(
+          ai,
+          {
+            contents: prompt,
+            config: {
+              responseMimeType: 'application/json',
+              responseSchema: {
+                type: Type.OBJECT,
+                properties: {
+                  overview: { type: Type.STRING },
+                  responsibilities: { type: Type.ARRAY, items: { type: Type.STRING } },
+                  requirements: { type: Type.ARRAY, items: { type: Type.STRING } },
+                  niceToHave: { type: Type.ARRAY, items: { type: Type.STRING } },
+                  benefitsAndPerks: { type: Type.ARRAY, items: { type: Type.STRING } },
+                  eligibilityNotes: { type: Type.STRING },
+                  applicationTips: { type: Type.ARRAY, items: { type: Type.STRING } },
+                },
+                required: [
+                  'overview',
+                  'responsibilities',
+                  'requirements',
+                  'niceToHave',
+                  'benefitsAndPerks',
+                  'eligibilityNotes',
+                  'applicationTips',
+                ],
+              },
+            },
+          },
+          ['gemini-3.1-flash-lite', 'gemini-4-hydrogen']
+        );
+
+        const parsed = JSON.parse((response.text ?? '{}').trim());
+        const formatted = {
+          roleTitle: String(job.roleTitle),
+          company: String(job.company || 'Employer'),
+          portalName: String(job.portalName || 'Job Board'),
+          location: String(job.location || 'Remote / Flexible'),
+          roleType: String(job.roleType || 'Full-Time'),
+          stipendOrSalary: String(job.stipendOrSalary || 'Not disclosed'),
+          deadlineIso: String(job.deadlineIso || ''),
+          applyUrl: String(job.applyUrl || ''),
+          sourceUrl: String(job.sourceUri || job.careersPageUrl || job.applyUrl || ''),
+          applyEmail: String(job.applyEmail || ''),
+          overview: String(parsed.overview || ''),
+          responsibilities: Array.isArray(parsed.responsibilities) ? parsed.responsibilities.slice(0, 6) : [],
+          requirements: Array.isArray(parsed.requirements) ? parsed.requirements.slice(0, 6) : [],
+          niceToHave: Array.isArray(parsed.niceToHave) ? parsed.niceToHave.slice(0, 4) : [],
+          benefitsAndPerks: Array.isArray(parsed.benefitsAndPerks) ? parsed.benefitsAndPerks.slice(0, 4) : [],
+          eligibilityNotes: String(parsed.eligibilityNotes || job.eligibilitySummary || ''),
+          applicationTips: Array.isArray(parsed.applicationTips) ? parsed.applicationTips.slice(0, 4) : [],
+          matchedSkills,
+          missingSkills,
+          matchScore: typeof job.eligibilityScore === 'number' ? job.eligibilityScore : 78,
+          generatedBy: 'ai' as const,
+        };
+        setCachedResponse(cacheKey, formatted);
+        res.json(formatted);
+        return;
+      } catch {
+        // Fall through cleanly to deterministic formatter below
+      }
+    }
+
+    // Deterministic structured JD parser fallback when AI key is unavailable
+    const sentences = rawDesc
+      .replace(/\s+/g, ' ')
+      .split(/(?<=[.!?])\s+/)
+      .map((s) => s.trim())
+      .filter((s) => s.length >= 18 && s.length <= 260);
+
+    const overview =
+      sentences.slice(0, 2).join(' ') ||
+      `${job.company || 'Employer'} is hiring for ${job.roleTitle} (${job.roleType || 'Full-Time'}) in ${job.location || 'Remote / Flexible'} via ${job.portalName || 'verified board'}.`;
+
+    const responsibilities =
+      sentences.slice(2, 6).length >= 2
+        ? sentences.slice(2, 6)
+        : [
+            `Build, test, and deliver features for the ${job.roleTitle} track at ${job.company || 'the team'}.`,
+            `Collaborate across engineering and product using ${requiredSkills.slice(0, 4).join(', ') || 'modern workflows'}.`,
+            `Maintain clear documentation, code quality, and measurable sprint outcomes.`,
+          ];
+
+    const requirements = [
+      `Hands-on experience with ${requiredSkills.slice(0, 5).join(', ') || 'core domain tools'}.`,
+      job.eligibilitySummary || `Aligned with ${job.eligibilityTier || 'early-career / skill-matched'} eligibility.`,
+      `Clear written and verbal collaboration in ${job.location || 'remote or hybrid teams'}.`,
+    ];
+
+    const formattedFallback = {
+      roleTitle: String(job.roleTitle),
+      company: String(job.company || 'Employer'),
+      portalName: String(job.portalName || 'Job Board'),
+      location: String(job.location || 'Remote / Flexible'),
+      roleType: String(job.roleType || 'Full-Time'),
+      stipendOrSalary: String(job.stipendOrSalary || 'Not disclosed'),
+      deadlineIso: String(job.deadlineIso || ''),
+      applyUrl: String(job.applyUrl || ''),
+      sourceUrl: String(job.sourceUri || job.careersPageUrl || job.applyUrl || ''),
+      applyEmail: String(job.applyEmail || ''),
+      overview,
+      responsibilities,
+      requirements,
+      niceToHave: [
+        missingSkills.length > 0
+          ? `Bonus familiarity with ${missingSkills.join(', ')} is a strong plus.`
+          : `Public portfolio, GitHub projects, or prior internship experience.`,
+      ],
+      benefitsAndPerks: [
+        `Compensation: ${job.stipendOrSalary || 'Competitive / Industry standard'}.`,
+        `Work Mode: ${job.location || 'Remote / Flexible'} (${job.roleType || 'Full-Time'}).`,
+      ],
+      eligibilityNotes: String(job.eligibilitySummary || `${job.eligibilityTier || 'Eligible Role'}`),
+      applicationTips: [
+        matchedSkills.length > 0
+          ? `Emphasize your direct experience with ${matchedSkills.slice(0, 4).join(', ')} in your cover letter.`
+          : `Highlight measurable projects aligned with ${job.roleTitle}.`,
+        job.applyEmail
+          ? `Send your cover letter + Resume PDF directly to ${job.applyEmail}.`
+          : `Submit through the verified ${job.portalName || 'portal'} listing link.`,
+      ],
+      matchedSkills,
+      missingSkills,
+      matchScore: typeof job.eligibilityScore === 'number' ? job.eligibilityScore : 78,
+      generatedBy: 'structured' as const,
+    };
+
+    res.json(formattedFallback);
   } catch (err) {
     sendApiError(res, err);
   }
@@ -648,54 +1414,212 @@ Keep the email under 190 words so busy recruiters actually read it. Include a co
   }
 });
 
-// 6. Tailored Interview Practice & Answer Coaching (gemini-3.1-flash-lite primary -> gemini-4-hydrogen failover)
+// 6. Tailored Interview Practice, 4-Dimension Rubric Coaching & Live Follow-Up Probing
 app.post('/api/ai/interview-prep', async (req, res) => {
   try {
-    const { mode, roleTitle, company, resume, question, candidateAnswer } = req.body ?? {};
-    const ai = getAiClient();
+    const {
+      mode,
+      roleTitle,
+      company,
+      resume,
+      question,
+      candidateAnswer,
+      roundType = 'Mixed Panel',
+      difficulty = 'Intern / Fresher',
+      followUpQuestion,
+      followUpAnswer,
+    } = req.body ?? {};
+
+    const safeRole = String(roleTitle || 'Software Engineering Intern');
+    const safeCompany = String(company || 'Top Tech Company');
+    const safeRound = String(roundType || 'Mixed Panel');
+    const safeDifficulty = String(difficulty || 'Intern / Fresher');
+
+    if (mode === 'followup') {
+      const fAns = String(followUpAnswer || '').trim();
+      if (!fAns) {
+        res.status(400).json({ error: 'Follow-up answer is required.' });
+        return;
+      }
+      if (process.env.GEMINI_API_KEY) {
+        try {
+          const ai = getAiClient();
+          const fPrompt = `You are SRII AI Friend, a sharp technical & behavioral interviewer for "${safeRole}" at "${safeCompany}".
+Original Question: "${question || ''}"
+Follow-Up Probe Asked: "${followUpQuestion || ''}"
+Candidate's Follow-Up Answer: "${fAns}"
+
+Evaluate how well the candidate handled the deeper probe. Return JSON:
+- score (0-100 integer)
+- feedback (2 concise sentences on depth, honesty, and structure)
+- improvedResponse (a crisp 2-3 sentence model follow-up answer)`;
+
+          const response = await generateWithModelPool(
+            ai,
+            {
+              contents: fPrompt,
+              config: {
+                responseMimeType: 'application/json',
+                responseSchema: {
+                  type: Type.OBJECT,
+                  properties: {
+                    score: { type: Type.INTEGER },
+                    feedback: { type: Type.STRING },
+                    improvedResponse: { type: Type.STRING },
+                  },
+                  required: ['score', 'feedback', 'improvedResponse'],
+                },
+              },
+            },
+            ['gemini-3.1-flash-lite', 'gemini-4-hydrogen'],
+            ThinkingLevel.LOW
+          );
+          const parsedFollowup = JSON.parse((response.text ?? '{}').trim()) as {
+            score?: number;
+            feedback?: string;
+            improvedResponse?: string;
+          };
+          res.json({
+            score: Math.max(0, Math.min(100, Math.round(Number(parsedFollowup.score) || 72))),
+            feedback: String(parsedFollowup.feedback || '').trim() || 'Solid follow-up answer with clear reasoning.',
+            improvedResponse: String(parsedFollowup.improvedResponse || '').trim() || fAns,
+          });
+          return;
+        } catch {
+          // Fall through cleanly
+        }
+      }
+
+      const words = fAns.split(/\s+/).filter(Boolean).length;
+      const hasMetrics = /\d/.test(fAns);
+      const fScore = Math.min(96, Math.max(60, 62 + Math.min(24, Math.floor(words / 3)) + (hasMetrics ? 8 : 0)));
+      res.json({
+        score: fScore,
+        feedback: `Solid follow-up handling (${words} words). ${hasMetrics ? 'Great job grounding your trade-off with concrete numbers.' : 'Try citing one specific trade-off metric or constraint to make this answer unforgettable.'}`,
+        improvedResponse: `To go deeper on that point: ${fAns.slice(0, 180)} — we explicitly weighed latency versus implementation complexity, validated the decision with benchmarks, and documented the fallback path for the team.`,
+      });
+      return;
+    }
 
     if (mode === 'evaluate') {
-      const evalPrompt = `You are SRII AI Friend, a warm and sharp technical & behavioral interview coach.
-Role: "${roleTitle || 'Target Role'}" at "${company || 'Company'}"
+      const ans = String(candidateAnswer || '').trim();
+      if (process.env.GEMINI_API_KEY) {
+        try {
+          const ai = getAiClient();
+          const evalPrompt = `You are SRII AI Friend, a warm and sharp technical & behavioral interview coach.
+Role: "${safeRole}" at "${safeCompany}" (${safeRound} · ${safeDifficulty})
 Question asked: "${question}"
-Candidate's Answer: "${candidateAnswer}"
+Candidate's Answer: "${ans}"
 
-Evaluate their answer thoroughly and kindly. Return JSON with:
-- score (0-100 integer)
+Evaluate their answer thoroughly and kindly across 4 dimensions (0-100 each). Return JSON with:
+- score (0-100 integer overall weighted score)
+- rubric: { technicalDepth (0-100), starStructure (0-100), clarity (0-100), roleAlignment (0-100) }
 - encouragement (warm 1-sentence friend-like note)
 - whatWorked (array of 2-3 specific positives)
 - howToLevelUp (array of 2-3 concrete fixes)
-- upgradedAnswer (a crisp STAR/technical rewrite they can practice saying aloud)`;
+- upgradedAnswer (a crisp STAR/technical rewrite they can practice saying aloud)
+- followUpQuestion (one realistic follow-up probe an interviewer would ask next based on their answer)
+- keyTakeaway (one punchy coaching rule to remember for interview day)`;
 
-      const response = await generateWithModelPool(
-        ai,
-        {
-          contents: evalPrompt,
-          config: {
-            responseMimeType: 'application/json',
-            responseSchema: {
-              type: Type.OBJECT,
-              properties: {
-                score: { type: Type.INTEGER },
-                encouragement: { type: Type.STRING },
-                whatWorked: { type: Type.ARRAY, items: { type: Type.STRING } },
-                howToLevelUp: { type: Type.ARRAY, items: { type: Type.STRING } },
-                upgradedAnswer: { type: Type.STRING },
+          const response = await generateWithModelPool(
+            ai,
+            {
+              contents: evalPrompt,
+              config: {
+                responseMimeType: 'application/json',
+                responseSchema: {
+                  type: Type.OBJECT,
+                  properties: {
+                    score: { type: Type.INTEGER },
+                    rubric: {
+                      type: Type.OBJECT,
+                      properties: {
+                        technicalDepth: { type: Type.INTEGER },
+                        starStructure: { type: Type.INTEGER },
+                        clarity: { type: Type.INTEGER },
+                        roleAlignment: { type: Type.INTEGER },
+                      },
+                      required: ['technicalDepth', 'starStructure', 'clarity', 'roleAlignment'],
+                    },
+                    encouragement: { type: Type.STRING },
+                    whatWorked: { type: Type.ARRAY, items: { type: Type.STRING } },
+                    howToLevelUp: { type: Type.ARRAY, items: { type: Type.STRING } },
+                    upgradedAnswer: { type: Type.STRING },
+                    followUpQuestion: { type: Type.STRING },
+                    keyTakeaway: { type: Type.STRING },
+                  },
+                  required: [
+                    'score',
+                    'rubric',
+                    'encouragement',
+                    'whatWorked',
+                    'howToLevelUp',
+                    'upgradedAnswer',
+                    'followUpQuestion',
+                    'keyTakeaway',
+                  ],
+                },
               },
-              required: ['score', 'encouragement', 'whatWorked', 'howToLevelUp', 'upgradedAnswer'],
             },
-          },
-        },
-        ['gemini-3.1-flash-lite', 'gemini-4-hydrogen'],
-        ThinkingLevel.LOW
-      );
-      res.json(JSON.parse((response.text ?? '{}').trim()));
+            ['gemini-3.1-flash-lite', 'gemini-4-hydrogen'],
+            ThinkingLevel.LOW
+          );
+          const clamp = (n: unknown, fb: number) => Math.max(0, Math.min(100, Math.round(Number(n) || fb)));
+          const parsedEval = JSON.parse((response.text ?? '{}').trim()) as Record<string, unknown>;
+          const rawRubric = (parsedEval.rubric ?? {}) as Record<string, unknown>;
+          const scoreVal = clamp(parsedEval.score, 74);
+          res.json({
+            ...parsedEval,
+            score: scoreVal,
+            rubric: {
+              technicalDepth: clamp(rawRubric.technicalDepth, scoreVal),
+              starStructure: clamp(rawRubric.starStructure, scoreVal),
+              clarity: clamp(rawRubric.clarity, scoreVal),
+              roleAlignment: clamp(rawRubric.roleAlignment, scoreVal),
+            },
+          });
+          return;
+        } catch {
+          // Fall through cleanly
+        }
+      }
+
+      const words = ans.split(/\s+/).filter(Boolean).length;
+      const hasNumbers = /\d/.test(ans);
+      const hasStar = /\b(situation|problem|challenge|built|implemented|designed|result|improved|reduced|increased|outcome)\b/i.test(ans);
+      const hasTech = /\b(api|database|sql|react|python|node|cache|latency|algorithm|complexity|architecture|test|deploy|model|pipeline)\b/i.test(ans);
+      const technicalDepth = Math.min(95, Math.max(55, 58 + (hasTech ? 18 : 6) + Math.min(16, Math.floor(words / 5))));
+      const starStructure = Math.min(95, Math.max(54, 56 + (hasStar ? 20 : 6) + (hasNumbers ? 12 : 0)));
+      const clarity = Math.min(96, Math.max(60, 66 + (words >= 25 && words <= 180 ? 18 : 8)));
+      const roleAlignment = Math.min(95, Math.max(58, 62 + (hasTech ? 14 : 6) + (hasNumbers ? 10 : 0)));
+      const score = Math.round(technicalDepth * 0.3 + starStructure * 0.25 + clarity * 0.2 + roleAlignment * 0.25);
+
+      res.json({
+        score,
+        rubric: { technicalDepth, starStructure, clarity, roleAlignment },
+        encouragement: `Great practice run for ${safeCompany}! Your response covers the core question clearly (${words} words).`,
+        whatWorked: [
+          'Directly addressed the interviewer prompt without meandering.',
+          hasStar ? 'Included clear action and outcome framing.' : 'Easy-to-follow conversational flow.',
+        ],
+        howToLevelUp: [
+          hasNumbers
+            ? 'Keep quantifying outcomes — recruiters remember concrete numbers.'
+            : 'Add at least one measurable metric (e.g., % speedup, error reduction, or user count).',
+          `Explicitly connect your design choices to what ${safeCompany} values for a ${safeRole}.`,
+        ],
+        upgradedAnswer: `In a recent project directly relevant to ${safeRole}, I tackled a clear bottleneck: ${ans.slice(0, 175)}. I broke the solution into testable milestones, validated the improvement with concrete metrics, and documented the trade-offs so the whole team could scale it reliably.`,
+        followUpQuestion: `If traffic or dataset size grew 10x on that project, what single component would break first and how would you redesign it?`,
+        keyTakeaway: 'Lead with your 1-sentence headline result, then walk through your exact decision and trade-off.',
+      });
       return;
     }
 
     const cacheKey = makeCacheKey('interview-gen', {
-      roleTitle,
-      company,
+      roleTitle: safeRole,
+      company: safeCompany,
+      roundType: safeRound,
+      difficulty: safeDifficulty,
       headline: resume?.headline,
       skills: resume?.skills,
     });
@@ -705,52 +1629,138 @@ Evaluate their answer thoroughly and kindly. Return JSON with:
       return;
     }
 
-    const genPrompt = `Generate 6 deeply personalized interview practice questions for "${roleTitle || 'Software / Product Intern'}" at "${company || 'a high-growth tech company'}" based specifically on this candidate's resume background.
-Resume:
+    if (process.env.GEMINI_API_KEY) {
+      try {
+        const ai = getAiClient();
+        const genPrompt = `Generate 6 deeply personalized interview practice questions for "${safeRole}" at "${safeCompany}".
+Round Focus: "${safeRound}"
+Difficulty Bar: "${safeDifficulty}"
+Candidate Resume:
 Headline: ${resume?.headline || ''}
 Skills: ${Array.isArray(resume?.skills) ? resume.skills.join(', ') : ''}
 Experience: ${String(resume?.experienceText || '').slice(0, 2000)}
 Projects: ${String(resume?.projectsText || '').slice(0, 2000)}
 
-Include a mix of Resume Deep-Dive, Technical/Domain, Behavioral (STAR), and Role-Specific Case questions. Return JSON.`;
+Tailor all 6 questions tightly to the selected Round Focus (${safeRound}) and Difficulty Bar (${safeDifficulty}), referencing their real skills/projects wherever relevant. Return JSON.`;
 
-    const response = await generateWithModelPool(
-      ai,
-      {
-        contents: genPrompt,
-        config: {
-          responseMimeType: 'application/json',
-          responseSchema: {
-            type: Type.OBJECT,
-            properties: {
-              questions: {
-                type: Type.ARRAY,
-                items: {
-                  type: Type.OBJECT,
-                  properties: {
-                    id: { type: Type.STRING },
-                    category: { type: Type.STRING },
-                    difficulty: { type: Type.STRING },
-                    question: { type: Type.STRING },
-                    whyAsked: { type: Type.STRING },
-                    keyPointsToHit: { type: Type.ARRAY, items: { type: Type.STRING } },
-                    sampleAnswer: { type: Type.STRING },
+        const response = await generateWithModelPool(
+          ai,
+          {
+            contents: genPrompt,
+            config: {
+              responseMimeType: 'application/json',
+              responseSchema: {
+                type: Type.OBJECT,
+                properties: {
+                  questions: {
+                    type: Type.ARRAY,
+                    items: {
+                      type: Type.OBJECT,
+                      properties: {
+                        id: { type: Type.STRING },
+                        category: { type: Type.STRING },
+                        difficulty: { type: Type.STRING },
+                        question: { type: Type.STRING },
+                        whyAsked: { type: Type.STRING },
+                        keyPointsToHit: { type: Type.ARRAY, items: { type: Type.STRING } },
+                        sampleAnswer: { type: Type.STRING },
+                      },
+                      required: [
+                        'id',
+                        'category',
+                        'difficulty',
+                        'question',
+                        'whyAsked',
+                        'keyPointsToHit',
+                        'sampleAnswer',
+                      ],
+                    },
                   },
-                  required: ['id', 'category', 'difficulty', 'question', 'whyAsked', 'keyPointsToHit', 'sampleAnswer'],
                 },
+                required: ['questions'],
               },
             },
-            required: ['questions'],
           },
-        },
-      },
-      ['gemini-3.1-flash-lite', 'gemini-4-hydrogen'],
-      ThinkingLevel.LOW
-    );
+          ['gemini-3.1-flash-lite', 'gemini-4-hydrogen'],
+          ThinkingLevel.LOW
+        );
 
-    const parsed = JSON.parse((response.text ?? '{}').trim());
-    setCachedResponse(cacheKey, parsed);
-    res.json(parsed);
+        const parsed = JSON.parse((response.text ?? '{}').trim());
+        setCachedResponse(cacheKey, parsed);
+        res.json(parsed);
+        return;
+      } catch {
+        // Fall through to structured resume-grounded bank
+      }
+    }
+
+    const skillsList: string[] = Array.isArray(resume?.skills) && resume.skills.length > 0
+      ? resume.skills.map((s: unknown) => String(s)).slice(0, 5)
+      : ['TypeScript', 'Python', 'SQL', 'System Design'];
+    const s1 = skillsList[0] || 'your core stack';
+    const s2 = skillsList[1] || 'backend APIs';
+    const s3 = skillsList[2] || 'data modeling';
+
+    const fallbackPayload = {
+      questions: [
+        {
+          id: 'q-1',
+          category: safeRound === 'Mixed Panel' ? 'Resume Deep-Dive' : safeRound,
+          difficulty: safeDifficulty,
+          question: `Walk me through your strongest project built with ${s1}. What architectural choice are you most proud of, and what would you redesign today for ${safeCompany}?`,
+          whyAsked: 'Evaluates authentic ownership, architectural judgment, and self-awareness.',
+          keyPointsToHit: ['1-sentence problem context', `Your specific ${s1} ownership`, 'Quantified impact', 'Honest v2 improvement'],
+          sampleAnswer: `I built a production project using ${s1} and ${s2} to streamline a slow manual workflow, reducing processing time by 35%. Today I would decouple background jobs for even cleaner horizontal scaling.`,
+        },
+        {
+          id: 'q-2',
+          category: safeRound === 'Behavioral (STAR)' ? 'Behavioral (STAR)' : 'Technical Deep-Dive',
+          difficulty: safeDifficulty,
+          question: `Describe the trickiest debugging or performance issue you faced involving ${s2} or ${s3}. How did you isolate the root cause?`,
+          whyAsked: 'Probes structured debugging instincts rather than textbook memorization.',
+          keyPointsToHit: ['Symptom & reproduction', 'Diagnostic instrumentation', 'Root cause', 'Fix + regression test'],
+          sampleAnswer: `When response latency spiked under load, I profiled query plans and network waterfalls, found an N+1 query pattern in ${s3}, batched the lookups with indexing, and cut p95 latency by 60%.`,
+        },
+        {
+          id: 'q-3',
+          category: 'System & Product Thinking',
+          difficulty: safeDifficulty,
+          question: `If you joined ${safeCompany} as a ${safeRole}, how would you design a reliable, low-latency feature end-to-end using ${s1} and ${s2}?`,
+          whyAsked: 'Tests end-to-end thinking across API contracts, failure modes, and UX.',
+          keyPointsToHit: ['Clear requirements & constraints', 'Data flow & storage choice', 'Edge cases & observability', 'Rollout plan'],
+          sampleAnswer: `I would define clear API schemas first, add caching and optimistic UI updates in ${s1}, protect writes with idempotency checks, and track error rates and latency from day one.`,
+        },
+        {
+          id: 'q-4',
+          category: 'Behavioral (STAR)',
+          difficulty: safeDifficulty,
+          question: `Tell me about a time you had to ramp up on an unfamiliar framework or codebase under a tight deadline. What was the outcome?`,
+          whyAsked: 'Signals ramp-up velocity and resilience for interns and early-career hires.',
+          keyPointsToHit: ['Situation & timeline', 'Focused learning strategy', 'Working deliverable shipped', 'Lesson carried forward'],
+          sampleAnswer: `Facing a 72-hour launch deadline on an unfamiliar tool, I built a minimal vertical prototype first to verify assumptions, leaned on official docs, and shipped the full feature ahead of QA.`,
+        },
+        {
+          id: 'q-5',
+          category: 'Collaboration & Ownership',
+          difficulty: safeDifficulty,
+          question: `Describe a disagreement with a teammate or mentor on a technical or product decision. How did you resolve it?`,
+          whyAsked: 'Checks humility, evidence-driven communication, and team fit.',
+          keyPointsToHit: ['Both viewpoints fairly framed', 'Data or prototype test used', 'Constructive consensus', 'Positive team outcome'],
+          sampleAnswer: `We disagreed on client vs. server caching. Instead of debating abstractly, I benchmarked both options on realistic payloads, shared the numbers, and we adopted a hybrid strategy everyone backed.`,
+        },
+        {
+          id: 'q-6',
+          category: 'Role & Company Motivation',
+          difficulty: safeDifficulty,
+          question: `Why ${safeCompany}, and how do your strengths in ${skillsList.slice(0, 3).join(', ')} position you to make an immediate impact in the first 90 days?`,
+          whyAsked: 'Separates genuinely researched candidates from generic mass applicants.',
+          keyPointsToHit: ['Specific product/mission hook', '30-60-90 day ramp mindset', 'Concrete skill alignment'],
+          sampleAnswer: `I admire ${safeCompany}'s product velocity and engineering bar. With hands-on experience in ${skillsList.slice(0, 3).join(', ')}, I can contribute to bug fixes and tests in week one and own scoped features within 60 days.`,
+        },
+      ],
+    };
+
+    res.json(fallbackPayload);
   } catch (err) {
     sendApiError(res, err);
   }
@@ -834,7 +1844,7 @@ Keep answers crisp, structured with clear next actions, and genuinely supportive
   }
 });
 
-// 9. Text-to-Speech (gemini-3.8-flash-lite-tts primary -> gemini-3.8-flash-tts failover; client also has keyless Web Speech fallback)
+// 9. Text-to-Speech (v1beta client: gemini-3.8-flash-lite-tts primary -> gemini-3.8-flash-tts failover; client also has keyless Web Speech fallback)
 app.post('/api/ai/tts', async (req, res) => {
   try {
     const { text, voiceName, style } = req.body ?? {};
@@ -842,12 +1852,12 @@ app.post('/api/ai/tts', async (req, res) => {
       res.status(400).json({ error: 'Text is required for speech synthesis.' });
       return;
     }
-    const ai = getAiClient();
+    const ttsAi = getV1BetaAiClient();
     const safeText = text.slice(0, 1500);
     const selectedVoice = ['Kore', 'Puck', 'Charon', 'Fenrir', 'Zephyr'].includes(voiceName) ? voiceName : 'Kore';
 
     const response = await generateWithModelPool(
-      ai,
+      ttsAi,
       {
         contents: [
           {
@@ -949,11 +1959,11 @@ ${JSON.stringify(emails.slice(0, 12)).slice(0, 6000)}`;
 async function startServer() {
   const server = http.createServer(app);
 
-  // WebSocket server for Gemini Live API (gemini-3.8-live) real-time voice coaching
+  // WebSocket server for Gemini Live API (gemini-4-live on v1beta) real-time voice coaching
   const wss = new WebSocketServer({ server, path: '/api/live' });
 
   wss.on('connection', (clientWs: WebSocket) => {
-    let liveSession: Awaited<ReturnType<ReturnType<typeof getAiClient>['live']['connect']>> | null = null;
+    let liveSession: Awaited<ReturnType<ReturnType<typeof getV1BetaAiClient>['live']['connect']>> | null = null;
     let isClosed = false;
 
     const sendSafe = (payload: Record<string, unknown>) => {
@@ -967,16 +1977,18 @@ async function startServer() {
         const data = JSON.parse(raw.toString());
 
         if (data.type === 'start') {
-          const ai = getAiClient();
+          const liveAi = getV1BetaAiClient();
           const role = String(data.roleTitle || 'Software & Product Roles');
           const company = String(data.company || 'your target companies');
+          const roundType = String(data.roundType || 'Mixed Panel');
+          const difficulty = String(data.difficulty || 'Intern / Fresher');
           const resumeSummary = String(data.resumeSummary || '').slice(0, 1800);
           const voice = ['Kore', 'Puck', 'Charon', 'Fenrir', 'Zephyr'].includes(data.voiceName)
             ? data.voiceName
             : 'Zephyr';
 
-          liveSession = await ai.live.connect({
-            model: 'gemini-3.8-live',
+          liveSession = await liveAi.live.connect({
+            model: 'gemini-4-live',
             config: {
               responseModalities: [Modality.AUDIO],
               speechConfig: {
@@ -985,7 +1997,7 @@ async function startServer() {
               inputAudioTranscription: {},
               outputAudioTranscription: {},
               systemInstruction: `You are SRII AI Friend, a warm, friendly, realistic AI voice interview coach and career friend on Stride.
-The candidate is practicing for: "${role}" at "${company}".
+The candidate is practicing for: "${role}" at "${company}" (Round: ${roundType}, Difficulty: ${difficulty}).
 Candidate background: ${resumeSummary || 'Student / early-career builder looking for internships and roles.'}
 Start by greeting them warmly as SRII AI Friend in 1-2 short sentences and asking your first tailored interview question. Keep your turns conversational, crisp (2-4 sentences), give quick constructive coaching after each answer, and then smoothly ask the next question.`,
             },

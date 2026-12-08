@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import {
   ArrowUpRight,
   Bell,
@@ -12,6 +12,7 @@ import {
   Trash2,
   Video,
 } from 'lucide-react';
+import { refreshWorkspaceMemoryOnly } from '../lib/firebase';
 import {
   createDeadlineDoc,
   createNoteDoc,
@@ -20,6 +21,11 @@ import {
   updateDeadlineDoc,
   updateNoteDoc,
 } from '../lib/store';
+import {
+  formatRelativeSyncTime,
+  loadWorkspaceMemory,
+  updateWorkspaceMemory,
+} from '../lib/workspaceCache';
 import {
   createCalendarDeadlineEvent,
   createGoogleMeetSpace,
@@ -80,9 +86,16 @@ export function WorkspaceHubView({
   });
   const [dlReminder, setDlReminder] = useState(60);
 
-  // Live Google Calendar & Tasks
-  const [calEvents, setCalEvents] = useState<CalendarEventSummary[]>([]);
-  const [gTasks, setGTasks] = useState<GoogleTaskSummary[]>([]);
+  // Live + Memory-Cached Google Calendar & Tasks
+  const [calEvents, setCalEvents] = useState<CalendarEventSummary[]>(() =>
+    loadWorkspaceMemory(uid).calendarEvents
+  );
+  const [gTasks, setGTasks] = useState<GoogleTaskSummary[]>(() =>
+    loadWorkspaceMemory(uid).googleTasks
+  );
+  const [lastCachedAt, setLastCachedAt] = useState<number>(() =>
+    loadWorkspaceMemory(uid).lastCalendarSyncAt || loadWorkspaceMemory(uid).lastSyncedAt
+  );
   const [loadingWorkspace, setLoadingWorkspace] = useState(false);
   const [wsError, setWsError] = useState('');
 
@@ -92,22 +105,52 @@ export function WorkspaceHubView({
   const [noteCategory, setNoteCategory] = useState<NoteCategory>('Interview Prep');
   const [noteFilter, setNoteFilter] = useState<'all' | NoteCategory>('all');
 
-  const handleLoadWorkspace = async (tokenOverride?: string | null) => {
-    const activeToken = tokenOverride ?? accessToken;
-    if (!activeToken) {
-      onRequireReconnect();
-      return;
+  useEffect(() => {
+    const snap = loadWorkspaceMemory(uid);
+    if (snap.calendarEvents.length > 0) setCalEvents(snap.calendarEvents);
+    if (snap.googleTasks.length > 0) setGTasks(snap.googleTasks);
+    if (snap.lastCalendarSyncAt || snap.lastSyncedAt) {
+      setLastCachedAt(snap.lastCalendarSyncAt || snap.lastSyncedAt);
     }
+  }, [uid]);
+
+  const handleLoadWorkspace = async (tokenOverride?: string | null) => {
     setLoadingWorkspace(true);
     setWsError('');
     try {
+      let activeToken = tokenOverride ?? accessToken;
+      if (!activeToken) {
+        // Strictly zero-popup memory + silent GIS token lookup first
+        const mem = await refreshWorkspaceMemoryOnly();
+        activeToken = mem.token;
+      }
+      if (!activeToken) {
+        const snap = loadWorkspaceMemory(uid);
+        setCalEvents(snap.calendarEvents);
+        setGTasks(snap.googleTasks);
+        setLastCachedAt(snap.lastCalendarSyncAt || snap.lastSyncedAt || Date.now());
+        onNotify(
+          snap.calendarEvents.length > 0 || snap.googleTasks.length > 0
+            ? `Loaded ${snap.calendarEvents.length} events and ${snap.googleTasks.length} tasks from Workspace memory cache (no relogin needed).`
+            : 'Workspace memory cache is ready. Click "Authorize Live Sync" only if you want to fetch fresh Google Calendar items.'
+        );
+        return;
+      }
       const [events, tasks] = await Promise.all([
         listUpcomingCalendarEvents(activeToken),
         listGoogleTasks(activeToken),
       ]);
       setCalEvents(events);
       setGTasks(tasks);
-      onNotify(`Synced ${events.length} Calendar events and ${tasks.length} Google Tasks.`);
+      const now = Date.now();
+      setLastCachedAt(now);
+      updateWorkspaceMemory(uid, {
+        calendarEvents: events,
+        googleTasks: tasks,
+        lastCalendarSyncAt: now,
+        lastSyncedAt: now,
+      });
+      onNotify(`Synced & cached ${events.length} Calendar events and ${tasks.length} Google Tasks.`);
     } catch (err) {
       setWsError(err instanceof Error ? err.message : 'Unable to fetch Google Calendar & Tasks.');
     } finally {
@@ -231,23 +274,33 @@ export function WorkspaceHubView({
             </button>
             <button
               type="button"
-              onClick={() => void handleReconnectAndSync()}
-              disabled={reconnecting}
-              className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium text-white bg-[#0B57D0] rounded-lg hover:bg-[#0842A0] disabled:opacity-60 whitespace-nowrap"
+              onClick={() => void handleLoadWorkspace()}
+              disabled={loadingWorkspace}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-white bg-[#0B57D0] rounded-lg hover:bg-[#0842A0] disabled:opacity-60 whitespace-nowrap"
             >
-              <RefreshCw className={`w-3.5 h-3.5 ${reconnecting ? 'animate-spin' : ''}`} />
-              {reconnecting ? 'Reconnecting...' : 'Reconnect Google Workspace & Calendar'}
+              <RefreshCw className={`w-3.5 h-3.5 ${loadingWorkspace ? 'animate-spin' : ''}`} />
+              {loadingWorkspace ? 'Updating Memory...' : 'Update Memory Cache'}
             </button>
+            {!accessToken && (
+              <button
+                type="button"
+                onClick={() => void handleReconnectAndSync()}
+                disabled={reconnecting}
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-slate-800 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 disabled:opacity-60 whitespace-nowrap"
+              >
+                {reconnecting ? 'Authorizing...' : 'Authorize Live Write Sync'}
+              </button>
+            )}
           </div>
         </div>
 
         <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-7 gap-3 pt-1">
           {[
-            { name: 'Gmail', active: Boolean(accessToken), note: accessToken ? 'Connected' : 'Reconnect' },
-            { name: 'Google Calendar', active: Boolean(accessToken), note: accessToken ? 'Connected' : 'Reconnect' },
-            { name: 'Google Tasks', active: Boolean(accessToken), note: accessToken ? 'Connected' : 'Reconnect' },
-            { name: 'Google Forms', active: Boolean(accessToken), note: accessToken ? 'Connected' : 'Reconnect' },
-            { name: 'Google Meet', active: Boolean(accessToken), note: accessToken ? 'Connected' : 'Reconnect' },
+            { name: 'Gmail', active: Boolean(accessToken) || lastCachedAt > 0, note: accessToken ? 'Live Connected' : lastCachedAt ? 'Memory Cached' : 'Ready' },
+            { name: 'Google Calendar', active: Boolean(accessToken) || calEvents.length > 0, note: accessToken ? 'Live Connected' : calEvents.length > 0 ? `${calEvents.length} cached` : 'Memory Ready' },
+            { name: 'Google Tasks', active: Boolean(accessToken) || gTasks.length > 0, note: accessToken ? 'Live Connected' : gTasks.length > 0 ? `${gTasks.length} cached` : 'Memory Ready' },
+            { name: 'Google Forms', active: Boolean(accessToken), note: accessToken ? 'Live Connected' : 'On-demand' },
+            { name: 'Google Meet', active: Boolean(accessToken), note: accessToken ? 'Live Connected' : 'On-demand' },
             { name: 'Cloud Notes', active: true, note: 'Firestore Sync' },
             {
               name: '50 Job Portals',
@@ -259,7 +312,7 @@ export function WorkspaceHubView({
               <p className="text-xs font-semibold text-slate-900 truncate">{svc.name}</p>
               <p
                 className={`text-xs font-mono tabular-nums mt-1 ${
-                  svc.active ? 'text-emerald-700' : 'text-amber-700'
+                  svc.active ? 'text-emerald-700' : 'text-slate-600'
                 }`}
               >
                 {svc.note}
@@ -267,6 +320,11 @@ export function WorkspaceHubView({
             </div>
           ))}
         </div>
+        {lastCachedAt > 0 && (
+          <p className="text-[11px] text-slate-500">
+            Workspace memory snapshot last updated <span className="font-mono">{formatRelativeSyncTime(lastCachedAt)}</span> — restores automatically on reload without relogin.
+          </p>
+        )}
       </section>
 
       {/* Deadlines, Alarms & Google Calendar / Tasks Sync */}

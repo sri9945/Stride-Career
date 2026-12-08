@@ -1,17 +1,29 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  Award,
+  CheckCircle2,
+  Download,
   FileSpreadsheet,
+  MessageSquarePlus,
   Mic,
   MicOff,
+  RotateCcw,
+  Send,
   Sparkles,
   Video,
   Volume2,
 } from 'lucide-react';
 import {
+  evaluateFollowUpWithAI,
   evaluateInterviewAnswerWithAI,
   generateInterviewQuestionsWithAI,
+  sendCoachChatMessage,
   speakTextWithFallback,
 } from '../lib/aiApi';
+import {
+  downloadGeneratedJdPdf,
+  generateInterviewReportPdf,
+} from '../lib/jobDescriptionPdf';
 import {
   createGoogleMeetSpace,
   createInterviewPrepGoogleForm,
@@ -31,6 +43,49 @@ interface Props {
   onRequireReconnect: () => void;
   onRequestConfirm: (req: ConfirmDialogRequest) => void;
   onNotify: (msg: string) => void;
+}
+
+interface FollowUpEval {
+  score: number;
+  feedback: string;
+  improvedResponse: string;
+}
+
+interface SpeechRecognitionAlternativeLike {
+  transcript: string;
+}
+
+interface SpeechRecognitionResultLike {
+  isFinal: boolean;
+  [index: number]: SpeechRecognitionAlternativeLike;
+}
+
+interface SpeechRecognitionEventLike {
+  resultIndex: number;
+  results: {
+    length: number;
+    [index: number]: SpeechRecognitionResultLike;
+  };
+}
+
+interface SpeechRecognitionLike {
+  continuous: boolean;
+  interimResults: boolean;
+  lang: string;
+  onresult: ((ev: SpeechRecognitionEventLike) => void) | null;
+  onerror: ((ev: { error?: string }) => void) | null;
+  onend: (() => void) | null;
+  start: () => void;
+  stop: () => void;
+}
+
+function getSpeechRecognitionCtor(): (new () => SpeechRecognitionLike) | null {
+  if (typeof window === 'undefined') return null;
+  const w = window as unknown as {
+    SpeechRecognition?: new () => SpeechRecognitionLike;
+    webkitSpeechRecognition?: new () => SpeechRecognitionLike;
+  };
+  return w.SpeechRecognition || w.webkitSpeechRecognition || null;
 }
 
 function floatTo16BitPcmBase64(input: Float32Array): string {
@@ -63,6 +118,34 @@ function base64Pcm24kToFloat32(base64: string): Float32Array<ArrayBuffer> {
   return samples;
 }
 
+const ROUND_TYPES = [
+  'Mixed Panel',
+  'Technical & Coding',
+  'System Design',
+  'Behavioral (STAR)',
+  'Resume Deep-Dive',
+] as const;
+
+const DIFFICULTY_BARS = [
+  'Intern / Fresher',
+  'Junior / Mid-Level',
+  'FAANG Bar',
+] as const;
+
+function scoreWidthClass(pct: number): string {
+  if (pct >= 95) return 'w-full';
+  if (pct >= 85) return 'w-11/12';
+  if (pct >= 75) return 'w-4/5';
+  if (pct >= 65) return 'w-2/3';
+  if (pct >= 55) return 'w-3/5';
+  if (pct >= 45) return 'w-1/2';
+  if (pct >= 30) return 'w-1/3';
+  if (pct >= 15) return 'w-1/5';
+  return 'w-1/12';
+}
+
+const PREP_SESSION_KEY = 'stride_interview_prep_session:v2';
+
 export function InterviewCoachView({
   profile,
   activeResume,
@@ -71,15 +154,20 @@ export function InterviewCoachView({
   onRequestConfirm,
   onNotify,
 }: Props) {
-  const [subTab, setSubTab] = useState<'voice' | 'qa'>('voice');
+  const [subTab, setSubTab] = useState<'voice' | 'qa'>('qa');
   const [roleTitle, setRoleTitle] = useState(profile?.targetRole || 'Software Engineering Intern');
   const [company, setCompany] = useState('Top Tech & Product Companies');
+  const [roundType, setRoundType] = useState<string>('Mixed Panel');
+  const [difficulty, setDifficulty] = useState<string>('Intern / Fresher');
   const [voiceName, setVoiceName] = useState('Zephyr');
 
-  // Live Voice API State
-  const [liveStatus, setLiveStatus] = useState<'idle' | 'connecting' | 'live'>('idle');
+  // Live Voice API + Browser Voice Fallback State
+  const [liveStatus, setLiveStatus] = useState<'idle' | 'connecting' | 'live' | 'browser_voice'>('idle');
   const [liveError, setLiveError] = useState('');
   const [transcripts, setTranscripts] = useState<Array<{ speaker: 'You' | 'SRII'; text: string }>>([]);
+  const [browserVoiceInput, setBrowserVoiceInput] = useState('');
+  const [browserListening, setBrowserListening] = useState(false);
+  const [browserReplying, setBrowserReplying] = useState(false);
   const [imgError, setImgError] = useState(false);
 
   const wsRef = useRef<WebSocket | null>(null);
@@ -90,8 +178,9 @@ export function InterviewCoachView({
   const nextStartTimeRef = useRef<number>(0);
   const activeSourcesRef = useRef<AudioBufferSourceNode[]>([]);
   const isLiveRef = useRef<boolean>(false);
+  const recognitionRef = useRef<SpeechRecognitionLike | null>(null);
 
-  // Q&A Practice State
+  // Q&A Practice, Rubric, Dictation & Follow-Up Probing State
   const [questions, setQuestions] = useState<InterviewQuestion[]>([]);
   const [generatingQs, setGeneratingQs] = useState(false);
   const [qaError, setQaError] = useState('');
@@ -99,14 +188,90 @@ export function InterviewCoachView({
   const [evals, setEvals] = useState<Record<string, InterviewEvalResult>>({});
   const [evaluatingId, setEvaluatingId] = useState<string | null>(null);
   const [speakingId, setSpeakingId] = useState<string | null>(null);
+  const [dictatingId, setDictatingId] = useState<string | null>(null);
+
+  // Follow-up probe state per question id
+  const [followUpAnswers, setFollowUpAnswers] = useState<Record<string, string>>({});
+  const [followUpEvals, setFollowUpEvals] = useState<Record<string, FollowUpEval>>({});
+  const [evaluatingFollowUpId, setEvaluatingFollowUpId] = useState<string | null>(null);
 
   // Workspace Links created
   const [meetLink, setMeetLink] = useState('');
   const [formResult, setFormResult] = useState<{ responderUri: string; editUrl: string } | null>(null);
 
+  // Restore cached interview prep session on mount
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    try {
+      const raw = window.localStorage.getItem(PREP_SESSION_KEY);
+      if (!raw) return;
+      const saved = JSON.parse(raw) as {
+        roleTitle?: string;
+        company?: string;
+        roundType?: string;
+        difficulty?: string;
+        questions?: InterviewQuestion[];
+        answers?: Record<string, string>;
+        evals?: Record<string, InterviewEvalResult>;
+        followUpAnswers?: Record<string, string>;
+        followUpEvals?: Record<string, FollowUpEval>;
+      };
+      if (Array.isArray(saved.questions) && saved.questions.length > 0) {
+        if (saved.roleTitle) setRoleTitle(saved.roleTitle);
+        if (saved.company) setCompany(saved.company);
+        if (saved.roundType) setRoundType(saved.roundType);
+        if (saved.difficulty) setDifficulty(saved.difficulty);
+        setQuestions(saved.questions);
+        setAnswers(saved.answers ?? {});
+        setEvals(saved.evals ?? {});
+        setFollowUpAnswers(saved.followUpAnswers ?? {});
+        setFollowUpEvals(saved.followUpEvals ?? {});
+      }
+    } catch {
+      // ignore corrupted session
+    }
+  }, []);
+
+  // Persist interview prep progress automatically
+  useEffect(() => {
+    if (typeof window === 'undefined' || questions.length === 0) return;
+    try {
+      window.localStorage.setItem(
+        PREP_SESSION_KEY,
+        JSON.stringify({
+          roleTitle,
+          company,
+          roundType,
+          difficulty,
+          questions,
+          answers,
+          evals,
+          followUpAnswers,
+          followUpEvals,
+        })
+      );
+    } catch {
+      // ignore storage quota
+    }
+  }, [roleTitle, company, roundType, difficulty, questions, answers, evals, followUpAnswers, followUpEvals]);
+
+  const stopSpeechRecognition = () => {
+    if (recognitionRef.current) {
+      try {
+        recognitionRef.current.stop();
+      } catch {
+        // ignore
+      }
+      recognitionRef.current = null;
+    }
+    setDictatingId(null);
+    setBrowserListening(false);
+  };
+
   const stopLiveSession = () => {
     isLiveRef.current = false;
     setLiveStatus('idle');
+    stopSpeechRecognition();
     if (wsRef.current) {
       try {
         if (wsRef.current.readyState === WebSocket.OPEN) {
@@ -153,6 +318,7 @@ export function InterviewCoachView({
     return () => {
       stopLiveSession();
     };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   const schedulePcmPlayback = (base64Pcm: string) => {
@@ -193,6 +359,95 @@ export function InterviewCoachView({
     }
   };
 
+  const startBrowserVoiceFallback = async (reason?: string) => {
+    stopLiveSession();
+    setLiveError(reason ? `${reason} Switched automatically to Browser Voice Mock mode.` : '');
+    setLiveStatus('browser_voice');
+    const opening = `Hi! I'm SRII AI Friend running your ${roundType} mock interview for ${roleTitle} at ${company} (${difficulty}). First question: Walk me through your strongest project on your resume and the toughest trade-off you solved.`;
+    setTranscripts([{ speaker: 'SRII', text: opening }]);
+    try {
+      await speakTextWithFallback({ text: opening, voiceName });
+    } catch {
+      // keep text visible even if speech synthesis is muted
+    }
+  };
+
+  const handleBrowserVoiceSend = async (spokenTextOverride?: string) => {
+    const userText = (spokenTextOverride ?? browserVoiceInput).trim();
+    if (!userText || browserReplying) return;
+    setBrowserVoiceInput('');
+    const nextHistory = [...transcripts, { speaker: 'You' as const, text: userText }];
+    setTranscripts(nextHistory);
+    setBrowserReplying(true);
+    try {
+      const chatHistory = nextHistory.slice(0, -1).map((t) => ({
+        role: t.speaker === 'You' ? ('user' as const) : ('model' as const),
+        text: t.text,
+      }));
+      const prompt = `[LIVE MOCK INTERVIEW — Role: ${roleTitle}, Company: ${company}, Round: ${roundType}, Difficulty: ${difficulty}] Candidate answered: "${userText}". Give 2 crisp sentences of coaching feedback, then ask ONE sharp follow-up or next interview question.`;
+      const res = await sendCoachChatMessage({
+        history: chatHistory,
+        message: prompt,
+        highThinking: false,
+        userContext: {
+          targetRole: roleTitle,
+          skills: activeResume?.skills ?? profile?.skills ?? [],
+        },
+      });
+      const reply =
+        res.reply?.trim() ||
+        `Good clarity! Try adding a concrete performance metric next time. Follow-up: What edge case or scaling limit would you tackle first in production at ${company}?`;
+      setTranscripts((prev) => [...prev, { speaker: 'SRII', text: reply }]);
+      try {
+        await speakTextWithFallback({ text: reply, voiceName });
+      } catch {
+        // ignore playback error
+      }
+    } finally {
+      setBrowserReplying(false);
+    }
+  };
+
+  const toggleBrowserVoiceMic = () => {
+    if (browserListening) {
+      stopSpeechRecognition();
+      return;
+    }
+    const Ctor = getSpeechRecognitionCtor();
+    if (!Ctor) {
+      setLiveError('Browser microphone dictation is unavailable here — type your reply below and press Send.');
+      return;
+    }
+    stopSpeechRecognition();
+    const rec = new Ctor();
+    rec.continuous = false;
+    rec.interimResults = true;
+    rec.lang = 'en-US';
+    let finalChunk = '';
+    rec.onresult = (ev) => {
+      let combined = '';
+      for (let i = ev.resultIndex; i < ev.results.length; i++) {
+        combined += ev.results[i][0].transcript;
+        if (ev.results[i].isFinal) {
+          finalChunk += ev.results[i][0].transcript + ' ';
+        }
+      }
+      setBrowserVoiceInput((finalChunk || combined).trim());
+    };
+    rec.onerror = () => {
+      setBrowserListening(false);
+    };
+    rec.onend = () => {
+      setBrowserListening(false);
+      if (finalChunk.trim()) {
+        void handleBrowserVoiceSend(finalChunk.trim());
+      }
+    };
+    recognitionRef.current = rec;
+    setBrowserListening(true);
+    rec.start();
+  };
+
   const startLiveSession = async () => {
     setLiveError('');
     setLiveStatus('connecting');
@@ -212,6 +467,12 @@ export function InterviewCoachView({
       const ws = new WebSocket(`${wsProto}//${window.location.host}/api/live`);
       wsRef.current = ws;
 
+      const connectTimeout = window.setTimeout(() => {
+        if (!isLiveRef.current) {
+          void startBrowserVoiceFallback('Real-time audio stream timed out.');
+        }
+      }, 6500);
+
       ws.onopen = () => {
         const resumeSummary = activeResume
           ? `${activeResume.headline}. Skills: ${activeResume.skills.join(', ')}. Projects: ${activeResume.projectsText.slice(0, 800)}`
@@ -222,6 +483,8 @@ export function InterviewCoachView({
             type: 'start',
             roleTitle,
             company,
+            roundType,
+            difficulty,
             voiceName,
             resumeSummary,
           })
@@ -231,10 +494,10 @@ export function InterviewCoachView({
       ws.onmessage = (event) => {
         const msg = JSON.parse(event.data);
         if (msg.type === 'ready') {
+          window.clearTimeout(connectTimeout);
           isLiveRef.current = true;
           setLiveStatus('live');
 
-          // Attach microphone audio pipeline
           const source = inputCtx.createMediaStreamSource(stream);
           const processor = inputCtx.createScriptProcessor(4096, 1, 1);
           processorRef.current = processor;
@@ -249,11 +512,10 @@ export function InterviewCoachView({
             wsRef.current.send(JSON.stringify({ type: 'audio', data: base64 }));
           };
 
-          // Prompt SRII AI Friend to greet and ask Question #1
           ws.send(
             JSON.stringify({
               type: 'text',
-              text: `Hi SRII AI Friend! I am ready to start my live mock interview for ${roleTitle} at ${company}. Please greet me and ask the first question.`,
+              text: `Hi SRII AI Friend! I am ready to start my ${roundType} (${difficulty}) live mock interview for ${roleTitle} at ${company}. Please greet me and ask the first question.`,
             })
           );
         } else if (msg.type === 'audio' && msg.data) {
@@ -277,25 +539,58 @@ export function InterviewCoachView({
             return [...prev, { speaker: 'SRII', text: msg.text }];
           });
         } else if (msg.type === 'error') {
-          setLiveError(msg.message || 'Live voice session encountered an error.');
-          stopLiveSession();
+          window.clearTimeout(connectTimeout);
+          void startBrowserVoiceFallback(msg.message || 'Gemini Live stream is currently busy.');
         } else if (msg.type === 'closed') {
-          stopLiveSession();
+          window.clearTimeout(connectTimeout);
+          if (isLiveRef.current) stopLiveSession();
         }
       };
 
       ws.onerror = () => {
-        setLiveError('Could not establish live voice connection. Please verify microphone access and try again.');
-        stopLiveSession();
+        window.clearTimeout(connectTimeout);
+        void startBrowserVoiceFallback('Live audio WebSocket unavailable in this host.');
       };
-    } catch (err) {
-      setLiveError(
-        err instanceof Error
-          ? err.message
-          : 'Microphone access is required for live voice interviews.'
-      );
-      stopLiveSession();
+    } catch {
+      void startBrowserVoiceFallback('Live microphone stream unavailable.');
     }
+  };
+
+  const toggleAnswerDictation = (qId: string) => {
+    if (dictatingId === qId) {
+      stopSpeechRecognition();
+      return;
+    }
+    const Ctor = getSpeechRecognitionCtor();
+    if (!Ctor) {
+      setQaError('Voice dictation is not supported in this browser. Please type your response.');
+      return;
+    }
+    stopSpeechRecognition();
+    const rec = new Ctor();
+    rec.continuous = true;
+    rec.interimResults = true;
+    rec.lang = 'en-US';
+    const baseText = (answers[qId] || '').trim();
+    rec.onresult = (ev) => {
+      let spoken = '';
+      for (let i = 0; i < ev.results.length; i++) {
+        spoken += ev.results[i][0].transcript;
+      }
+      setAnswers((prev) => ({
+        ...prev,
+        [qId]: [baseText, spoken.trim()].filter(Boolean).join(' '),
+      }));
+    };
+    rec.onerror = () => {
+      setDictatingId(null);
+    };
+    rec.onend = () => {
+      setDictatingId(null);
+    };
+    recognitionRef.current = rec;
+    setDictatingId(qId);
+    rec.start();
   };
 
   const handleGenerateQuestions = async () => {
@@ -306,9 +601,15 @@ export function InterviewCoachView({
         roleTitle,
         company,
         resume: activeResume ?? undefined,
+        roundType,
+        difficulty,
       });
       setQuestions(res.questions || []);
-      onNotify(`Prepared ${res.questions?.length || 0} tailored interview questions.`);
+      setAnswers({});
+      setEvals({});
+      setFollowUpAnswers({});
+      setFollowUpEvals({});
+      onNotify(`Prepared ${res.questions?.length || 0} ${roundType} questions (${difficulty}).`);
     } catch (err) {
       setQaError(err instanceof Error ? err.message : 'Failed to generate questions.');
     } finally {
@@ -327,12 +628,36 @@ export function InterviewCoachView({
         company,
         question: q.question,
         candidateAnswer: answerText,
+        roundType,
+        difficulty,
       });
       setEvals((prev) => ({ ...prev, [q.id]: res }));
+      onNotify(`Scored ${res.score}/100 with 4-dimension rubric & follow-up probe.`);
     } catch (err) {
       setQaError(err instanceof Error ? err.message : 'Could not evaluate answer.');
     } finally {
       setEvaluatingId(null);
+    }
+  };
+
+  const handleEvaluateFollowUp = async (q: InterviewQuestion, probeQuestion: string) => {
+    const fAns = (followUpAnswers[q.id] || '').trim();
+    if (!fAns) return;
+    setEvaluatingFollowUpId(q.id);
+    setQaError('');
+    try {
+      const res = await evaluateFollowUpWithAI({
+        roleTitle,
+        company,
+        question: q.question,
+        followUpQuestion: probeQuestion,
+        followUpAnswer: fAns,
+      });
+      setFollowUpEvals((prev) => ({ ...prev, [q.id]: res }));
+    } catch (err) {
+      setQaError(err instanceof Error ? err.message : 'Could not score follow-up answer.');
+    } finally {
+      setEvaluatingFollowUpId(null);
     }
   };
 
@@ -351,6 +676,37 @@ export function InterviewCoachView({
     }
   };
 
+  const handleExportPrepPdf = () => {
+    if (questions.length === 0) {
+      setQaError('Generate practice questions first before exporting your Interview Readiness PDF.');
+      return;
+    }
+    const pdf = generateInterviewReportPdf({
+      roleTitle,
+      company,
+      roundType,
+      difficulty,
+      candidateName: profile?.displayName || activeResume?.fullName || 'Candidate',
+      questions,
+      answers,
+      evals,
+    });
+    downloadGeneratedJdPdf(pdf);
+    onNotify(`Downloaded ${pdf.filename} (${pdf.sizeKb} KB).`);
+  };
+
+  const handleClearSession = () => {
+    setQuestions([]);
+    setAnswers({});
+    setEvals({});
+    setFollowUpAnswers({});
+    setFollowUpEvals({});
+    if (typeof window !== 'undefined') {
+      window.localStorage.removeItem(PREP_SESSION_KEY);
+    }
+    onNotify('Cleared saved interview prep session.');
+  };
+
   const handleExportToGoogleForm = () => {
     if (!accessToken) {
       onRequireReconnect();
@@ -365,6 +721,7 @@ export function InterviewCoachView({
       description: `Stride will create a new Google Form in your Google account with ${questions.length} tailored practice questions for ${roleTitle}.`,
       details: [
         `Form Title: Stride Interview Prep — ${roleTitle} (${company})`,
+        `Round: ${roundType} · ${difficulty}`,
         `Questions included: ${questions.length}`,
       ],
       confirmLabel: 'Create Google Form',
@@ -388,7 +745,7 @@ export function InterviewCoachView({
       title: 'Create Google Meet Mock Interview Space',
       description:
         'Stride will create a new Google Meet conference room in your Google account for peer mock interviews or mentor feedback sessions.',
-      details: [`Purpose: Mock interview practice for ${roleTitle}`],
+      details: [`Purpose: ${roundType} mock interview for ${roleTitle}`],
       confirmLabel: 'Create Meet Room',
       onConfirm: async () => {
         const space = await createGoogleMeetSpace(accessToken);
@@ -398,12 +755,36 @@ export function InterviewCoachView({
     });
   };
 
+  const readinessStats = useMemo(() => {
+    const list = Object.values(evals);
+    if (list.length === 0) return null;
+    const avg = (fn: (e: InterviewEvalResult) => number) =>
+      Math.round(list.reduce((sum, e) => sum + fn(e), 0) / list.length);
+    return {
+      evaluatedCount: list.length,
+      overallAvg: avg((e) => e.score || 0),
+      technicalAvg: avg((e) => e.rubric?.technicalDepth ?? e.score),
+      starAvg: avg((e) => e.rubric?.starStructure ?? e.score),
+      clarityAvg: avg((e) => e.rubric?.clarity ?? e.score),
+      alignmentAvg: avg((e) => e.rubric?.roleAlignment ?? e.score),
+    };
+  }, [evals]);
+
   return (
     <div className="space-y-6">
-      {/* Shared Context & Mode Switcher */}
+      {/* Shared Context, Round Selector & Mode Switcher */}
       <section className="bg-white border border-slate-200 rounded-xl p-6 space-y-5">
         <div className="flex flex-wrap items-center justify-between gap-4">
           <div className="flex items-center gap-1 p-1 bg-slate-100 rounded-lg">
+            <button
+              type="button"
+              onClick={() => setSubTab('qa')}
+              className={`px-3.5 py-2 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
+                subTab === 'qa' ? 'bg-white text-slate-900 shadow-sm' : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              4-Dim Rubric Q&amp;A &amp; Follow-Up Coach
+            </button>
             <button
               type="button"
               onClick={() => setSubTab('voice')}
@@ -413,25 +794,26 @@ export function InterviewCoachView({
             >
               Live Voice Mock Interview
             </button>
-            <button
-              type="button"
-              onClick={() => setSubTab('qa')}
-              className={`px-3.5 py-2 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
-                subTab === 'qa' ? 'bg-white text-slate-900 shadow-sm' : 'text-slate-600 hover:text-slate-900'
-              }`}
-            >
-              Tailored Question Bank & STAR Evaluator
-            </button>
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
+            {questions.length > 0 && (
+              <button
+                type="button"
+                onClick={handleExportPrepPdf}
+                className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-white bg-slate-900 rounded-lg hover:bg-slate-800 whitespace-nowrap"
+              >
+                <Download className="w-3.5 h-3.5" />
+                Export Prep Report PDF
+              </button>
+            )}
             <button
               type="button"
               onClick={handleCreateMeetRoom}
               className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 whitespace-nowrap"
             >
               <Video className="w-3.5 h-3.5 text-[#0B57D0]" />
-              Create Google Meet Room
+              Create Meet Room
             </button>
             <button
               type="button"
@@ -439,7 +821,7 @@ export function InterviewCoachView({
               className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 whitespace-nowrap"
             >
               <FileSpreadsheet className="w-3.5 h-3.5 text-[#0B57D0]" />
-              Export Quiz to Google Forms
+              Export to Google Forms
             </button>
           </div>
         </div>
@@ -469,9 +851,9 @@ export function InterviewCoachView({
           </div>
         )}
 
-        <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3.5">
           <label className="block">
-            <span className="text-xs font-medium text-slate-600">Role you are interviewing for</span>
+            <span className="text-xs font-medium text-slate-600">Target Role</span>
             <input
               type="text"
               value={roleTitle}
@@ -480,7 +862,7 @@ export function InterviewCoachView({
             />
           </label>
           <label className="block">
-            <span className="text-xs font-medium text-slate-600">Target Company / Sector</span>
+            <span className="text-xs font-medium text-slate-600">Company / Sector</span>
             <input
               type="text"
               value={company}
@@ -489,14 +871,44 @@ export function InterviewCoachView({
             />
           </label>
           <label className="block">
-            <span className="text-xs font-medium text-slate-600">Coach Voice Persona</span>
+            <span className="text-xs font-medium text-slate-600">Interview Round Focus</span>
+            <select
+              value={roundType}
+              onChange={(e) => setRoundType(e.target.value)}
+              disabled={liveStatus !== 'idle'}
+              className="mt-1 w-full px-3 py-2 text-sm border border-slate-300 rounded-lg bg-white"
+            >
+              {ROUND_TYPES.map((r) => (
+                <option key={r} value={r}>
+                  {r}
+                </option>
+              ))}
+            </select>
+          </label>
+          <label className="block">
+            <span className="text-xs font-medium text-slate-600">Difficulty Bar</span>
+            <select
+              value={difficulty}
+              onChange={(e) => setDifficulty(e.target.value)}
+              disabled={liveStatus !== 'idle'}
+              className="mt-1 w-full px-3 py-2 text-sm border border-slate-300 rounded-lg bg-white"
+            >
+              {DIFFICULTY_BARS.map((d) => (
+                <option key={d} value={d}>
+                  {d}
+                </option>
+              ))}
+            </select>
+          </label>
+          <label className="block">
+            <span className="text-xs font-medium text-slate-600">Coach Voice</span>
             <select
               value={voiceName}
               onChange={(e) => setVoiceName(e.target.value)}
               disabled={liveStatus !== 'idle'}
               className="mt-1 w-full px-3 py-2 text-sm border border-slate-300 rounded-lg bg-white"
             >
-              <option value="Zephyr">Zephyr (Warm & Natural)</option>
+              <option value="Zephyr">Zephyr (Warm &amp; Natural)</option>
               <option value="Kore">Kore (Clear Mentor)</option>
               <option value="Puck">Puck (Energetic)</option>
               <option value="Charon">Charon (Executive)</option>
@@ -507,7 +919,7 @@ export function InterviewCoachView({
       </section>
 
       {subTab === 'voice' ? (
-        <section className="bg-white border border-slate-200 rounded-xl p-6 space-y-6">
+        <section className="bg-white border border-slate-200 rounded-xl p-6 space-y-5">
           <div className="flex flex-col md:flex-row items-start md:items-center justify-between gap-5 pb-5 border-b border-slate-100">
             <div className="flex items-center gap-4">
               <div className="w-16 h-16 rounded-full overflow-hidden border border-slate-200 bg-slate-100 shrink-0">
@@ -527,37 +939,49 @@ export function InterviewCoachView({
               </div>
               <div>
                 <h2 className="text-lg font-semibold text-slate-900">
-                  Real-Time Voice Interview with SRII AI Friend
+                  Real-Time Voice Mock Interview ({roundType})
                 </h2>
                 <p className="text-sm text-slate-600 mt-0.5">
-                  Speak naturally using your microphone — SRII AI Friend listens in real time, asks follow-ups on your projects, and coaches your delivery.
+                  Powered by Gemini 4 Live audio streaming with automatic Browser Voice Mock failover so voice practice always works seamlessly.
                 </p>
               </div>
             </div>
 
-            {liveStatus === 'idle' ? (
-              <button
-                type="button"
-                onClick={startLiveSession}
-                className="inline-flex items-center gap-2 px-5 py-2.5 text-sm font-medium text-white bg-[#0B57D0] rounded-lg hover:bg-[#0842A0] transition-colors whitespace-nowrap"
-              >
-                <Mic className="w-4 h-4" />
-                Start Live Voice Interview
-              </button>
-            ) : (
-              <button
-                type="button"
-                onClick={stopLiveSession}
-                className="inline-flex items-center gap-2 px-5 py-2.5 text-sm font-medium text-white bg-red-600 rounded-lg hover:bg-red-700 transition-colors whitespace-nowrap"
-              >
-                <MicOff className="w-4 h-4" />
-                {liveStatus === 'connecting' ? 'Connecting...' : 'End Voice Session'}
-              </button>
-            )}
+            <div className="flex flex-wrap items-center gap-2">
+              {liveStatus === 'idle' ? (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => void startLiveSession()}
+                    className="inline-flex items-center gap-2 px-4 py-2.5 text-sm font-medium text-white bg-[#0B57D0] rounded-lg hover:bg-[#0842A0] transition-colors whitespace-nowrap"
+                  >
+                    <Mic className="w-4 h-4" />
+                    Start Live Audio Round
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void startBrowserVoiceFallback()}
+                    className="inline-flex items-center gap-2 px-3.5 py-2.5 text-xs font-medium text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 whitespace-nowrap"
+                  >
+                    <Volume2 className="w-4 h-4 text-[#0B57D0]" />
+                    Browser Voice Mode
+                  </button>
+                </>
+              ) : (
+                <button
+                  type="button"
+                  onClick={stopLiveSession}
+                  className="inline-flex items-center gap-2 px-5 py-2.5 text-sm font-medium text-white bg-red-600 rounded-lg hover:bg-red-700 transition-colors whitespace-nowrap"
+                >
+                  <MicOff className="w-4 h-4" />
+                  {liveStatus === 'connecting' ? 'Connecting...' : 'End Voice Session'}
+                </button>
+              )}
+            </div>
           </div>
 
           {liveError && (
-            <div className="p-3.5 text-sm text-red-700 bg-red-50 border border-red-200 rounded-lg">
+            <div className="p-3.5 text-xs text-amber-900 bg-amber-50 border border-amber-200 rounded-lg">
               {liveError}
             </div>
           )}
@@ -568,10 +992,10 @@ export function InterviewCoachView({
                 <p className="text-sm font-medium text-slate-800">
                   {liveStatus === 'live'
                     ? 'Connected — SRII AI Friend is speaking. Talk naturally whenever you are ready.'
-                    : 'Click Start Live Voice Interview to begin a two-way spoken mock round.'}
+                    : 'Click Start Live Audio Round (or Browser Voice Mode) to begin a spoken mock interview.'}
                 </p>
                 <p className="text-xs text-slate-500 mt-1 max-w-md">
-                  You can interrupt SRII mid-sentence just like a real interview, and live transcripts appear right here for review.
+                  Tailored to {roleTitle} at {company} · {roundType} · {difficulty}.
                 </p>
               </div>
             ) : (
@@ -594,16 +1018,102 @@ export function InterviewCoachView({
               ))
             )}
           </div>
+
+          {liveStatus === 'browser_voice' && (
+            <div className="flex flex-wrap items-center gap-2 pt-1">
+              <button
+                type="button"
+                onClick={toggleBrowserVoiceMic}
+                className={`inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium rounded-lg border whitespace-nowrap ${
+                  browserListening
+                    ? 'bg-red-50 text-red-700 border-red-200'
+                    : 'bg-white text-slate-700 border-slate-300 hover:bg-slate-50'
+                }`}
+              >
+                {browserListening ? <MicOff className="w-3.5 h-3.5" /> : <Mic className="w-3.5 h-3.5 text-[#0B57D0]" />}
+                {browserListening ? 'Stop Listening' : 'Speak Answer'}
+              </button>
+              <input
+                type="text"
+                value={browserVoiceInput}
+                onChange={(e) => setBrowserVoiceInput(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') {
+                    e.preventDefault();
+                    void handleBrowserVoiceSend();
+                  }
+                }}
+                placeholder="Speak via mic or type your spoken answer here..."
+                className="flex-1 min-w-[220px] px-3.5 py-2 text-sm border border-slate-300 rounded-lg focus:outline-none focus:border-[#0B57D0]"
+              />
+              <button
+                type="button"
+                onClick={() => void handleBrowserVoiceSend()}
+                disabled={browserReplying || !browserVoiceInput.trim()}
+                className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium text-white bg-[#0B57D0] rounded-lg hover:bg-[#0842A0] disabled:opacity-50 whitespace-nowrap"
+              >
+                <Send className="w-3.5 h-3.5" />
+                {browserReplying ? 'Coaching...' : 'Send Reply'}
+              </button>
+            </div>
+          )}
         </section>
       ) : (
         <section className="space-y-4">
+          {/* Session Readiness Dashboard */}
+          {readinessStats && (
+            <div className="bg-white border border-slate-200 rounded-xl p-5 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div className="flex items-center gap-2">
+                  <Award className="w-4 h-4 text-[#0B57D0]" />
+                  <h3 className="text-sm font-semibold text-slate-900">
+                    Live Interview Readiness Scoreboard ({readinessStats.evaluatedCount}/{questions.length} evaluated)
+                  </h3>
+                </div>
+                <div className="flex items-center gap-3">
+                  <span className="text-base font-bold font-mono tabular-nums text-emerald-700">
+                    {readinessStats.overallAvg}/100 Overall
+                  </span>
+                  <button
+                    type="button"
+                    onClick={handleClearSession}
+                    className="inline-flex items-center gap-1 text-xs text-slate-500 hover:text-slate-900"
+                  >
+                    <RotateCcw className="w-3 h-3" />
+                    Reset Session
+                  </button>
+                </div>
+              </div>
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs">
+                {[
+                  { label: 'Technical Depth', value: readinessStats.technicalAvg },
+                  { label: 'STAR Structure', value: readinessStats.starAvg },
+                  { label: 'Clarity & Conciseness', value: readinessStats.clarityAvg },
+                  { label: 'Role Alignment', value: readinessStats.alignmentAvg },
+                ].map((metric) => (
+                  <div key={metric.label} className="p-3 bg-slate-50 border border-slate-200 rounded-lg space-y-1.5">
+                    <div className="flex items-center justify-between">
+                      <span className="text-slate-600 font-medium">{metric.label}</span>
+                      <span className="font-mono font-bold text-slate-900">{metric.value}%</span>
+                    </div>
+                    <div className="h-1.5 bg-slate-200 rounded-full overflow-hidden">
+                      <div
+                        className={`h-full bg-[#0B57D0] rounded-full transition-all ${scoreWidthClass(metric.value)}`}
+                      />
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+
           <div className="bg-white border border-slate-200 rounded-xl p-5 flex flex-wrap items-center justify-between gap-4">
             <div>
               <h2 className="text-base font-semibold text-slate-900">
-                Resume-Grounded Practice Questions (High Thinking Mode)
+                Resume-Grounded {roundType} Panel ({difficulty})
               </h2>
               <p className="text-xs text-slate-500 mt-0.5">
-                Generates behavioral, technical, and project deep-dive questions specific to your active resume.
+                Dictate or type your responses for 4-dimension rubric scoring, STAR rewrites, and realistic interviewer follow-up probes.
               </p>
             </div>
             <button
@@ -613,7 +1123,7 @@ export function InterviewCoachView({
               className="inline-flex items-center gap-2 px-4 py-2 text-sm font-medium text-white bg-[#0B57D0] rounded-lg hover:bg-[#0842A0] disabled:opacity-60 whitespace-nowrap"
             >
               <Sparkles className="w-4 h-4" />
-              {generatingQs ? 'Generating Tailored Set...' : 'Generate 6 Practice Questions'}
+              {generatingQs ? 'Generating Tailored Set...' : `Generate 6 ${roundType} Questions`}
             </button>
           </div>
 
@@ -626,13 +1136,15 @@ export function InterviewCoachView({
           {questions.length === 0 ? (
             <div className="bg-white border border-slate-200 rounded-xl p-10 text-center">
               <p className="text-sm text-slate-600">
-                Click Generate 6 Practice Questions to build a personalized mock round based on your resume skills and projects.
+                Choose your round focus and difficulty above, then click Generate to start a tailored mock interview with 4-dimension scoring and PDF report export.
               </p>
             </div>
           ) : (
             <div className="space-y-4">
               {questions.map((q, idx) => {
                 const evaluation = evals[q.id];
+                const followUpEval = followUpEvals[q.id];
+                const isDictating = dictatingId === q.id;
                 return (
                   <article
                     key={q.id || idx}
@@ -664,21 +1176,36 @@ export function InterviewCoachView({
                         rows={3}
                         value={answers[q.id] || ''}
                         onChange={(e) => setAnswers((prev) => ({ ...prev, [q.id]: e.target.value }))}
-                        placeholder="Draft your spoken response using Situation, Task, Action, and Result..."
+                        placeholder="Type or dictate your spoken response using Situation, Task, Action, and Result..."
                         className="w-full px-3.5 py-2.5 text-sm border border-slate-300 rounded-lg focus:outline-none focus:border-[#0B57D0]"
                       />
                       <div className="flex flex-wrap items-center justify-between gap-2">
-                        <details className="text-xs text-slate-600">
-                          <summary className="cursor-pointer font-medium text-slate-700 hover:text-slate-900">
-                            View key points & model answer
-                          </summary>
-                          <div className="mt-2 p-3.5 bg-slate-50 border border-slate-200 rounded-lg space-y-2 max-w-2xl">
-                            <p className="font-medium text-slate-800">
-                              Hit these points: {q.keyPointsToHit.join(' · ')}
-                            </p>
-                            <p className="text-slate-700 leading-relaxed">{q.sampleAnswer}</p>
-                          </div>
-                        </details>
+                        <div className="flex flex-wrap items-center gap-3">
+                          <button
+                            type="button"
+                            onClick={() => toggleAnswerDictation(q.id)}
+                            className={`inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium rounded-md border ${
+                              isDictating
+                                ? 'bg-red-50 text-red-700 border-red-200'
+                                : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50'
+                            }`}
+                          >
+                            {isDictating ? <MicOff className="w-3.5 h-3.5" /> : <Mic className="w-3.5 h-3.5 text-[#0B57D0]" />}
+                            {isDictating ? 'Stop Dictating' : 'Dictate Answer'}
+                          </button>
+
+                          <details className="text-xs text-slate-600">
+                            <summary className="cursor-pointer font-medium text-slate-700 hover:text-slate-900">
+                              View key points &amp; model answer
+                            </summary>
+                            <div className="mt-2 p-3.5 bg-slate-50 border border-slate-200 rounded-lg space-y-2 max-w-2xl">
+                              <p className="font-medium text-slate-800">
+                                Hit these points: {q.keyPointsToHit.join(' · ')}
+                              </p>
+                              <p className="text-slate-700 leading-relaxed">{q.sampleAnswer}</p>
+                            </div>
+                          </details>
+                        </div>
 
                         <button
                           type="button"
@@ -686,19 +1213,44 @@ export function InterviewCoachView({
                           disabled={evaluatingId === q.id || !(answers[q.id] || '').trim()}
                           className="px-4 py-1.5 text-xs font-medium text-white bg-slate-900 rounded-lg hover:bg-slate-800 disabled:opacity-50 whitespace-nowrap"
                         >
-                          {evaluatingId === q.id ? 'Evaluating...' : "Get SRII's Feedback"}
+                          {evaluatingId === q.id ? 'Scoring 4-Dim Rubric...' : 'Evaluate with 4-Dim Rubric'}
                         </button>
                       </div>
                     </div>
 
                     {evaluation && (
-                      <div className="pt-4 border-t border-slate-200 space-y-3">
+                      <div className="pt-4 border-t border-slate-200 space-y-4">
                         <div className="flex items-baseline justify-between gap-2">
                           <p className="text-sm font-medium text-slate-900">{evaluation.encouragement}</p>
                           <span className="text-base font-bold font-mono tabular-nums text-[#0B57D0]">
                             {evaluation.score}/100
                           </span>
                         </div>
+
+                        {/* 4-Dimension Rubric Breakdown */}
+                        {evaluation.rubric && (
+                          <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 text-xs">
+                            {[
+                              { label: 'Technical Depth', val: evaluation.rubric.technicalDepth },
+                              { label: 'STAR Structure', val: evaluation.rubric.starStructure },
+                              { label: 'Clarity', val: evaluation.rubric.clarity },
+                              { label: 'Role Alignment', val: evaluation.rubric.roleAlignment },
+                            ].map((r) => (
+                              <div key={r.label} className="p-2.5 bg-slate-50 border border-slate-200 rounded-lg space-y-1">
+                                <div className="flex items-center justify-between">
+                                  <span className="text-slate-600">{r.label}</span>
+                                  <span className="font-mono font-semibold text-slate-900">{r.val}%</span>
+                                </div>
+                                <div className="h-1.5 bg-slate-200 rounded-full overflow-hidden">
+                                  <div
+                                    className={`h-full bg-[#0B57D0] rounded-full ${scoreWidthClass(r.val)}`}
+                                  />
+                                </div>
+                              </div>
+                            ))}
+                          </div>
+                        )}
+
                         <div className="grid grid-cols-1 md:grid-cols-2 gap-4 text-xs">
                           <div>
                             <p className="font-semibold text-emerald-700 mb-1">What worked</p>
@@ -717,10 +1269,70 @@ export function InterviewCoachView({
                             </ul>
                           </div>
                         </div>
-                        <div className="p-3.5 bg-slate-50 border border-slate-200 rounded-lg text-xs text-slate-800 leading-relaxed">
-                          <span className="font-semibold block mb-1">Polished STAR Rewrite:</span>
-                          {evaluation.upgradedAnswer}
+
+                        <div className="p-3.5 bg-slate-50 border border-slate-200 rounded-lg text-xs text-slate-800 leading-relaxed space-y-1.5">
+                          <span className="font-semibold block">Polished STAR Rewrite:</span>
+                          <p>{evaluation.upgradedAnswer}</p>
+                          {evaluation.keyTakeaway && (
+                            <p className="text-[#0B57D0] font-medium pt-1">
+                              Key Takeaway: {evaluation.keyTakeaway}
+                            </p>
+                          )}
                         </div>
+
+                        {/* Interactive Live Follow-Up Probe */}
+                        {evaluation.followUpQuestion && (
+                          <div className="p-4 bg-blue-50/60 border border-blue-200 rounded-lg space-y-2.5">
+                            <p className="text-xs font-semibold text-slate-900 flex items-center gap-1.5">
+                              <MessageSquarePlus className="w-3.5 h-3.5 text-[#0B57D0]" />
+                              <span>Interviewer Follow-Up Probe</span>
+                            </p>
+                            <p className="text-xs text-slate-800 font-medium leading-relaxed">
+                              &ldquo;{evaluation.followUpQuestion}&rdquo;
+                            </p>
+                            <div className="flex flex-wrap items-center gap-2">
+                              <input
+                                type="text"
+                                value={followUpAnswers[q.id] || ''}
+                                onChange={(e) =>
+                                  setFollowUpAnswers((prev) => ({ ...prev, [q.id]: e.target.value }))
+                                }
+                                placeholder="Answer the interviewer's follow-up probe to test depth..."
+                                className="flex-1 min-w-[220px] px-3 py-1.5 text-xs bg-white border border-slate-300 rounded-lg focus:outline-none focus:border-[#0B57D0]"
+                              />
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  void handleEvaluateFollowUp(q, evaluation.followUpQuestion!)
+                                }
+                                disabled={
+                                  evaluatingFollowUpId === q.id || !(followUpAnswers[q.id] || '').trim()
+                                }
+                                className="px-3 py-1.5 text-xs font-medium text-white bg-[#0B57D0] rounded-lg hover:bg-[#0842A0] disabled:opacity-50 whitespace-nowrap"
+                              >
+                                {evaluatingFollowUpId === q.id ? 'Scoring Probe...' : 'Score Follow-Up'}
+                              </button>
+                            </div>
+                            {followUpEval && (
+                              <div className="p-3 bg-white border border-blue-200 rounded-md text-xs space-y-1">
+                                <div className="flex items-center justify-between">
+                                  <span className="font-semibold text-emerald-700 inline-flex items-center gap-1">
+                                    <CheckCircle2 className="w-3.5 h-3.5" />
+                                    Follow-Up Coaching
+                                  </span>
+                                  <span className="font-mono font-bold text-[#0B57D0]">
+                                    {followUpEval.score}/100
+                                  </span>
+                                </div>
+                                <p className="text-slate-700">{followUpEval.feedback}</p>
+                                <p className="text-slate-600 pt-1">
+                                  <strong className="text-slate-800">Sharper Probe Reply:</strong>{' '}
+                                  {followUpEval.improvedResponse}
+                                </p>
+                              </div>
+                            )}
+                          </div>
+                        )}
                       </div>
                     )}
                   </article>

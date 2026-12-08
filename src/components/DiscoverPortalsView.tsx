@@ -3,17 +3,22 @@ import ReactMarkdown from 'react-markdown';
 import {
   ArrowUpRight,
   Bookmark,
+  Brain,
   Check,
   CheckCircle2,
   Compass,
-  Copy,
+  ExternalLink,
   FileText,
   Link2,
   Mail,
   MapPin,
+  RotateCcw,
   Search,
+  ShieldCheck,
   SlidersHorizontal,
   Sparkles,
+  ThumbsDown,
+  ThumbsUp,
   Zap,
 } from 'lucide-react';
 import {
@@ -26,7 +31,21 @@ import {
   discoverJobsWithAI,
   fetchNearbyHubsWithAI,
   generateCoverLetterWithAI,
+  resolveRecruiterEmailWithAI,
 } from '../lib/aiApi';
+import { ensureFreshWorkspaceToken } from '../lib/firebase';
+import {
+  getLearningSignals,
+  getModelDiagnostics,
+  recordJobFeedback,
+  resetLearningModel,
+  syncLearningFromApplications,
+} from '../lib/learningModel';
+import {
+  formatRelativeSyncTime,
+  loadDiscoveryMemory,
+  saveDiscoveryMemory,
+} from '../lib/workspaceCache';
 import {
   createApplicationDoc,
   createDeadlineDoc,
@@ -42,11 +61,13 @@ import {
   getGmailSentUrl,
   sendGmailApplication,
 } from '../lib/workspace';
+import { JobDescriptionPdfModal } from './JobDescriptionPdfModal';
 import type {
   ApplicationDoc,
   ConfirmDialogRequest,
   DiscoveredJob,
   GroundingSource,
+  JobMatchingMeta,
   ResumeDoc,
   UserProfile,
 } from '../types';
@@ -71,6 +92,26 @@ type EligibilityFilter = 'all' | 'college' | 'fresher' | 'direct_email';
 
 function jobKey(job: Pick<DiscoveredJob, 'company' | 'roleTitle'>): string {
   return `${job.company.trim().toLowerCase()}__${job.roleTitle.trim().toLowerCase()}`;
+}
+
+function getDisplayHost(url?: string): string {
+  if (!url) return '';
+  try {
+    return new URL(url).hostname.replace(/^www\./, '');
+  } catch {
+    return '';
+  }
+}
+
+function buildCompactJdSnippet(job: DiscoveredJob): string {
+  const raw = String(job.descriptionText || '').replace(/\s+/g, ' ').trim();
+  if (raw.length >= 45) {
+    return raw.length > 175 ? `${raw.slice(0, 172).trim()}...` : raw;
+  }
+  const skills = (job.matchedSkills?.length ? job.matchedSkills : job.requiredSkills || [])
+    .slice(0, 4)
+    .join(', ');
+  return `${job.roleType} opportunity at ${job.company} (${job.location})${skills ? ` focusing on ${skills}` : ''}. Open JD & PDF Preview for structured responsibilities, requirements, and tailored tips.`;
 }
 
 export function DiscoverPortalsView({
@@ -104,6 +145,13 @@ export function DiscoverPortalsView({
   const [jobs, setJobs] = useState<DiscoveredJob[]>([]);
   const [summaryNote, setSummaryNote] = useState('');
   const [sources, setSources] = useState<GroundingSource[]>([]);
+  const [matchingMeta, setMatchingMeta] = useState<JobMatchingMeta | null>(null);
+
+  // Adaptive Learning Model State + Cached Discovery + JD Preview Modal
+  const [learningVersion, setLearningVersion] = useState(0);
+  const [fetchingEmailKey, setFetchingEmailKey] = useState<string | null>(null);
+  const [cachedScanAt, setCachedScanAt] = useState<number>(0);
+  const [jdPreviewJob, setJdPreviewJob] = useState<DiscoveredJob | null>(null);
 
   // Instant One-Tap Apply state per job key
   const [applyingKey, setApplyingKey] = useState<string | null>(null);
@@ -114,8 +162,7 @@ export function DiscoverPortalsView({
         channelLabel: string;
         applyUrl: string;
         gmailSentUrl: string;
-        sentToRecruiter: boolean;
-        copiedPacket: boolean;
+        recipientEmail: string;
       }
     >
   >({});
@@ -135,6 +182,46 @@ export function DiscoverPortalsView({
   const [imgError, setImgError] = useState(false);
 
   const lastAutoScanRef = useRef<number>(0);
+
+  // Hydrate last cached discovery snapshot on mount so returning users see matches immediately
+  useEffect(() => {
+    if (!uid || jobs.length > 0) return;
+    const cached = loadDiscoveryMemory(uid);
+    if (cached && cached.jobs.length > 0) {
+      setJobs(cached.jobs);
+      setSummaryNote(cached.summaryNote || '');
+      setSources(cached.sources || []);
+      setMatchingMeta(cached.matchingMeta ?? null);
+      if (cached.query) setQuery(cached.query);
+      if (cached.location) setLocation(cached.location);
+      setCachedScanAt(cached.savedAt);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [uid]);
+
+  // Continuously train adaptive model from existing tracked applications
+  useEffect(() => {
+    if (!uid || applications.length === 0) return;
+    syncLearningFromApplications(uid, applications);
+    setLearningVersion((v) => v + 1);
+  }, [uid, applications]);
+
+  const learningSignals = useMemo(
+    () => getLearningSignals(uid),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [uid, learningVersion]
+  );
+
+  const modelDiagnostics = useMemo(
+    () => getModelDiagnostics(uid),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [uid, learningVersion]
+  );
+
+  const likedKeySet = useMemo(
+    () => new Set(learningSignals.likedKeys),
+    [learningSignals.likedKeys]
+  );
 
   const selectedPortalIds = useMemo(
     () => new Set(profile?.preferredPortals ?? []),
@@ -167,6 +254,8 @@ export function DiscoverPortalsView({
     return ['React', 'TypeScript', 'Python', 'SQL'];
   }, [activeResume?.skills, profile?.skills]);
 
+  const selfEmailLower = (userEmail || profile?.email || '').trim().toLowerCase();
+
   const filteredJobs = useMemo(() => {
     return jobs.filter((job) => {
       if (eligibilityFilter === 'all') return true;
@@ -179,11 +268,15 @@ export function DiscoverPortalsView({
         return tier.includes('fresher') || rt === 'full-time' || rt === 'apprenticeship';
       }
       if (eligibilityFilter === 'direct_email') {
-        return Boolean(job.applyEmail && job.applyEmail.includes('@'));
+        return Boolean(
+          job.applyEmail &&
+            job.applyEmail.includes('@') &&
+            job.applyEmail.toLowerCase() !== selfEmailLower
+        );
       }
       return true;
     });
-  }, [jobs, eligibilityFilter]);
+  }, [jobs, eligibilityFilter, selfEmailLower]);
 
   const filteredPortals = useMemo(() => {
     const q = portalSearch.trim().toLowerCase();
@@ -222,6 +315,7 @@ export function DiscoverPortalsView({
         overridePortals ??
         JOB_PORTALS.filter((p) => selectedPortalIds.has(p.id)).map((p) => p.name);
 
+      const latestSignals = getLearningSignals(uid);
       const res = await discoverJobsWithAI({
         query:
           query.trim() ||
@@ -236,15 +330,35 @@ export function DiscoverPortalsView({
         experienceLevel: profile?.experienceLevel || 'Student / Intern',
         includeCollegeInternships,
         includeFresherRoles,
+        learningSignals: latestSignals,
       });
 
-      setJobs(res.jobs || []);
+      const resolvedJobs = res.jobs || [];
+      setJobs(resolvedJobs);
       setSummaryNote(res.summaryNote || res.rawMarkdown || '');
       setSources(res.sources || []);
+      setMatchingMeta(res.matchingMeta ?? null);
       setEligibilityFilter('all');
-      if (res.jobs?.length) {
+      const now = Date.now();
+      setCachedScanAt(now);
+      saveDiscoveryMemory({
+        uid,
+        query:
+          query.trim() ||
+          activeResume?.headline ||
+          profile?.targetRole ||
+          'Software Engineering Intern & Fresher',
+        location: location.trim() || activeResume?.location || 'India / Remote',
+        jobs: resolvedJobs,
+        summaryNote: res.summaryNote || res.rawMarkdown || '',
+        sources: res.sources || [],
+        matchingMeta: res.matchingMeta ?? null,
+        savedAt: now,
+      });
+      if (resolvedJobs.length) {
+        const withEmail = resolvedJobs.filter((j) => Boolean(j.applyEmail)).length;
         onNotify(
-          `Found ${res.jobs.length} eligible jobs & internships matched to your resume and skills.`
+          `Found ${resolvedJobs.length} apt roles (${withEmail} with verified recruiter email).`
         );
       }
     } catch (err) {
@@ -263,9 +377,70 @@ export function DiscoverPortalsView({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [autoScanToken]);
 
+  const handleFeedback = (job: DiscoveredJob, kind: 'like' | 'dismiss') => {
+    recordJobFeedback(uid, job, kind);
+    setLearningVersion((v) => v + 1);
+    if (kind === 'dismiss') {
+      const k = jobKey(job);
+      setJobs((prev) => prev.filter((item) => jobKey(item) !== k));
+      onNotify(`Dismissed "${job.roleTitle}" — matching model updated to avoid similar roles.`);
+    } else {
+      onNotify(`Marked "${job.roleTitle}" as a good match — similar roles will rank higher.`);
+    }
+  };
+
+  const handleResetLearning = () => {
+    resetLearningModel(uid);
+    setLearningVersion((v) => v + 1);
+    onNotify('Reset adaptive matching preferences. Run a new scan for fresh scoring.');
+  };
+
+  const handleFetchEmailForCard = async (job: DiscoveredJob): Promise<DiscoveredJob> => {
+    const key = jobKey(job);
+    setFetchingEmailKey(key);
+    try {
+      const resolved = await resolveRecruiterEmailWithAI({
+        company: job.company,
+        roleTitle: job.roleTitle,
+        applyUrl: job.applyUrl,
+        portalName: job.portalName,
+        existingEmail: job.applyEmail,
+      });
+
+      if (resolved.email && resolved.email.toLowerCase() !== selfEmailLower) {
+        const updatedJob: DiscoveredJob = {
+          ...job,
+          applyEmail: resolved.email,
+          applyChannel: 'Direct Email + Portal',
+          emailSource:
+            resolved.confidence === 'verified_listing'
+              ? 'Verified from job listing'
+              : resolved.confidence === 'company_careers_page'
+                ? 'Verified from company careers page'
+                : 'Verified via web research',
+          careersPageUrl: resolved.careersPageUrl,
+          candidateEmails: resolved.candidateEmails,
+        };
+        setJobs((prev) => prev.map((item) => (jobKey(item) === key ? updatedJob : item)));
+        onNotify(`Fetched recruiter email for ${job.company}: ${resolved.email}`);
+        return updatedJob;
+      }
+
+      onNotify(
+        `${job.company} has no public recruiter email — use Official Portal Apply or enter an HR email in Customize.`
+      );
+      return {
+        ...job,
+        careersPageUrl: resolved.careersPageUrl || job.applyUrl,
+      };
+    } finally {
+      setFetchingEmailKey(null);
+    }
+  };
+
   const handleSaveJob = async (job: DiscoveredJob) => {
     const matchTag = [
-      typeof job.eligibilityScore === 'number' ? `${job.eligibilityScore}% Eligible` : '',
+      typeof job.eligibilityScore === 'number' ? `${job.eligibilityScore}% Match` : '',
       job.eligibilityTier || '',
     ]
       .filter(Boolean)
@@ -278,12 +453,15 @@ export function DiscoverPortalsView({
       roleType: job.roleType,
       location: job.location,
       stipendOrSalary: job.stipendOrSalary,
-      applyEmail: job.applyEmail,
+      applyEmail:
+        job.applyEmail && job.applyEmail.toLowerCase() !== selfEmailLower ? job.applyEmail : '',
       applyUrl: job.applyUrl,
       status: 'saved',
       matchReason: matchTag ? `[${matchTag}] ${job.matchReason}` : job.matchReason,
       deadlineIso: job.deadlineIso,
     });
+    recordJobFeedback(uid, job, 'like');
+    setLearningVersion((v) => v + 1);
     onNotify(`Saved ${job.roleTitle} at ${job.company} to your tracker.`);
   };
 
@@ -291,80 +469,84 @@ export function DiscoverPortalsView({
     const key = jobKey(job);
     if (applyingKey) return;
 
-    // Always ensure Gmail OAuth token is active so every One-Tap Apply creates a real trace in Gmail Sent
-    if (!accessToken) {
-      onRequireReconnect();
-      onNotify(
-        'Reconnect Google Workspace (Gmail) first so Stride can send your application email and save it in your Gmail Sent folder.'
-      );
-      return;
-    }
-
-    const hasDirectEmail = Boolean(job.applyEmail && job.applyEmail.includes('@'));
-    const selfEmail = (userEmail || profile?.email || '').trim();
-    const targetRecipient = hasDirectEmail ? job.applyEmail.trim() : selfEmail;
-
-    if (!targetRecipient || !targetRecipient.includes('@')) {
-      setSearchError(
-        'No recipient email available. Click Customize to enter a recruiter email or sign in with Google.'
-      );
-      return;
-    }
-
     setApplyingKey(key);
     setSearchError('');
 
     try {
-      // Step 1: Draft a resume-tailored cover letter
+      // Step 1: Ensure we have the REAL employer recruiter/careers email (NEVER send to selfEmail!)
+      let workingJob = job;
+      const existingValidRecruiter =
+        workingJob.applyEmail &&
+        workingJob.applyEmail.includes('@') &&
+        workingJob.applyEmail.trim().toLowerCase() !== selfEmailLower;
+
+      if (!existingValidRecruiter) {
+        onNotify(`Researching official recruiter/careers email for ${job.company}...`);
+        workingJob = await handleFetchEmailForCard(job);
+      }
+
+      const targetRecipient = (workingJob.applyEmail || '').trim();
+      const hasVerifiedRecruiter = Boolean(
+        targetRecipient &&
+          targetRecipient.includes('@') &&
+          targetRecipient.toLowerCase() !== selfEmailLower
+      );
+
+      // If no real recruiter email exists publicly, NEVER silently email the user's own Gmail.
+      // Instead open OneTapApplyDrawer pre-populated with official portal URL + mandatory Resume PDF + manual To: field.
+      if (!hasVerifiedRecruiter) {
+        setApplyingKey(null);
+        onOneTapApply(workingJob);
+        onNotify(
+          `${workingJob.company} uses an online portal form (no public recruiter email found). Review your cover letter & Resume PDF in the drawer or enter an HR email.`
+        );
+        return;
+      }
+
+      // Ensure Workspace token is active (silent refresh first, minimal friction)
+      let activeToken = accessToken;
+      if (!activeToken) {
+        activeToken = await ensureFreshWorkspaceToken();
+        if (!activeToken) {
+          setApplyingKey(null);
+          onRequireReconnect();
+          onNotify(
+            'Refresh Google Workspace to send your application email with your Resume PDF attached.'
+          );
+          return;
+        }
+      }
+
+      // Step 2: Draft a resume-tailored cover letter
       const candidateName = profile?.displayName || activeResume?.fullName || 'Candidate';
       const draft = await generateCoverLetterWithAI({
-        roleTitle: job.roleTitle,
-        company: job.company,
-        portalName: job.portalName,
+        roleTitle: workingJob.roleTitle,
+        company: workingJob.company,
+        portalName: workingJob.portalName,
         tone: 'Warm, direct, and confident',
         resume: activeResume ?? undefined,
         candidateName,
         fastMode: true,
       });
 
-      const baseSubject =
-        draft.subject || `Application for ${job.roleTitle} - ${candidateName}`;
+      const emailSubject =
+        draft.subject || `Application for ${workingJob.roleTitle} - ${candidateName}`;
       const resumeFooter = activeResume
-        ? `\n\n---\nCandidate Snapshot (${activeResume.fullName || candidateName})\nHeadline: ${activeResume.headline}\nSkills: ${(activeResume.skills || []).join(', ')}\nLinks: ${activeResume.links || 'Available on request'}\nPhone: ${activeResume.phone || ''}`
+        ? `\n\n---\n${activeResume.fullName || candidateName} · ${activeResume.headline || ''}\nSkills: ${(activeResume.skills || []).join(', ')}${activeResume.links ? `\nLinks: ${activeResume.links}` : ''}${activeResume.phone ? `\nPhone: ${activeResume.phone}` : ''}`
         : '';
-      const coverLetterCore = `${draft.body || ''}${resumeFooter}`.trim();
+      const emailBody = `${draft.body || ''}${resumeFooter}`.trim();
 
-      const portalStatus = getPortalStatusUrl(job.portalName, job.applyUrl);
-      const emailSubject = hasDirectEmail
-        ? baseSubject
-        : `[Stride Application Packet] ${job.roleTitle} at ${job.company} (${job.portalName})`;
-      const emailBody = hasDirectEmail
-        ? coverLetterCore
-        : [
-            `STRIDE ONE-TAP APPLICATION PACKET (${job.portalName})`,
-            `Role: ${job.roleTitle}`,
-            `Company: ${job.company}`,
-            `Location: ${job.location}`,
-            `Direct Portal Apply Link: ${job.applyUrl || portalStatus.url}`,
-            `Portal Status Page: ${portalStatus.url}`,
-            '',
-            'Why this packet was emailed to your Gmail:',
-            `${job.portalName} requires signing in on their website to submit the portal form (no public recruiter email was listed). Your tailored cover letter is ready below to paste into the portal form or forward directly to a recruiter email — and this email stays permanently in your Gmail Sent folder for proof & tracking.`,
-            '',
-            '================ TAILORED COVER LETTER ================',
-            `Subject: ${baseSubject}`,
-            '',
-            coverLetterCore,
-          ].join('\n');
-
+      const portalStatus = getPortalStatusUrl(workingJob.portalName, workingJob.applyUrl);
       const dueDateIso =
-        job.deadlineIso && /^\d{4}-\d{2}-\d{2}/.test(job.deadlineIso)
-          ? `${job.deadlineIso.slice(0, 10)}T18:00:00`
+        workingJob.deadlineIso && /^\d{4}-\d{2}-\d{2}/.test(workingJob.deadlineIso)
+          ? `${workingJob.deadlineIso.slice(0, 10)}T18:00:00`
           : new Date(Date.now() + 5 * 86400000).toISOString();
 
       const matchTag = [
-        typeof job.eligibilityScore === 'number' ? `${job.eligibilityScore}% Eligible` : '',
-        job.eligibilityTier || '',
+        typeof workingJob.eligibilityScore === 'number'
+          ? `${workingJob.eligibilityScore}% Match`
+          : '',
+        workingJob.eligibilityTier || '',
       ]
         .filter(Boolean)
         .join(' · ');
@@ -373,7 +555,7 @@ export function DiscoverPortalsView({
       const mandatoryResumePdf = generateResumePdf(
         buildResumePdfInputFromDocs({
           uid,
-          userEmail: selfEmail,
+          userEmail: selfEmailLower,
           profile,
           activeResume,
         })
@@ -382,18 +564,15 @@ export function DiscoverPortalsView({
       const finalizeApplication = async () => {
         setApplyingKey(key);
         try {
-          let copiedPacket = false;
-          if (!hasDirectEmail) {
-            try {
-              await navigator.clipboard.writeText(`Subject: ${baseSubject}\n\n${coverLetterCore}`);
-              copiedPacket = true;
-            } catch {
-              copiedPacket = false;
-            }
+          const sendToken = activeToken || (await ensureFreshWorkspaceToken());
+          if (!sendToken) {
+            onRequireReconnect();
+            setApplyingKey(null);
+            return;
           }
 
-          // ALWAYS send a real email through Gmail API with the mandatory Resume PDF attached
-          const sent = await sendGmailApplication(accessToken, {
+          // Send directly to the verified RECRUITER email address with mandatory Resume PDF attached
+          const sent = await sendGmailApplication(sendToken, {
             to: targetRecipient,
             subject: emailSubject,
             body: emailBody,
@@ -406,77 +585,69 @@ export function DiscoverPortalsView({
           const gmailMessageId = sent.id;
           const gmailSentUrl = sent.sentUrl || getGmailSentUrl(sent.id);
 
-          let calendarEventId = '';
-          let taskId = '';
           const [ev, task] = await Promise.all([
-            createCalendarDeadlineEvent(accessToken, {
-              title: `Follow-up / Deadline: ${job.roleTitle} at ${job.company}`,
-              description: `Portal: ${job.portalName}\nListing: ${job.applyUrl || 'Direct'}\nGmail Sent Receipt: ${gmailSentUrl}\nAttached Resume PDF: ${mandatoryResumePdf.filename}\n${draft.followUpNote || ''}`,
+            createCalendarDeadlineEvent(sendToken, {
+              title: `Follow-up / Deadline: ${workingJob.roleTitle} at ${workingJob.company}`,
+              description: `Portal: ${workingJob.portalName}\nTo: ${targetRecipient}\nListing: ${workingJob.applyUrl || 'Direct'}\nGmail Sent: ${gmailSentUrl}\nAttached Resume PDF: ${mandatoryResumePdf.filename}\n${draft.followUpNote || ''}`,
               startIso: new Date(dueDateIso).toISOString(),
               reminderMinutes: 60,
             }),
-            createGoogleTask(accessToken, {
-              title: hasDirectEmail
-                ? `Follow up: ${job.roleTitle} at ${job.company} (${job.portalName})`
-                : `Finalize & track portal form: ${job.roleTitle} at ${job.company} (${job.portalName})`,
+            createGoogleTask(sendToken, {
+              title: `Follow up: ${workingJob.roleTitle} at ${workingJob.company} (${targetRecipient})`,
               notes:
                 draft.followUpNote ||
-                `Gmail Sent link: ${gmailSentUrl} | Attached PDF: ${mandatoryResumePdf.filename} | Portal link: ${job.applyUrl || portalStatus.url}`,
+                `Gmail Sent: ${gmailSentUrl} | Attached PDF: ${mandatoryResumePdf.filename} | Portal: ${workingJob.applyUrl || portalStatus.url}`,
               dueIso: new Date(dueDateIso).toISOString(),
             }),
           ]);
-          calendarEventId = ev.id;
-          taskId = task.id;
 
-          const channelLabel = hasDirectEmail
-            ? `Sent directly via Gmail to ${targetRecipient} with Resume PDF (${mandatoryResumePdf.filename}) attached`
-            : `Gmail Application Packet sent to ${targetRecipient} with Resume PDF (${mandatoryResumePdf.filename}) attached — open ${job.portalName} link to finalize portal form`;
+          const channelLabel = `Sent via Gmail to ${targetRecipient} with Resume PDF (${mandatoryResumePdf.filename}) attached`;
 
           await createApplicationDoc(uid, {
-            roleTitle: job.roleTitle,
-            company: job.company,
-            portalName: job.portalName,
-            roleType: job.roleType,
-            location: job.location,
-            stipendOrSalary: job.stipendOrSalary,
+            roleTitle: workingJob.roleTitle,
+            company: workingJob.company,
+            portalName: workingJob.portalName,
+            roleType: workingJob.roleType,
+            location: workingJob.location,
+            stipendOrSalary: workingJob.stipendOrSalary,
             applyEmail: targetRecipient,
-            applyUrl: job.applyUrl,
+            applyUrl: workingJob.applyUrl,
             status: 'applied',
-            coverLetterSubject: baseSubject,
-            coverLetterBody: coverLetterCore,
-            matchReason: matchTag ? `[${matchTag}] ${job.matchReason}` : job.matchReason,
+            coverLetterSubject: emailSubject,
+            coverLetterBody: emailBody,
+            matchReason: matchTag ? `[${matchTag}] ${workingJob.matchReason}` : workingJob.matchReason,
             feedbackNotes: `${channelLabel}${draft.followUpNote ? ` · Next step: ${draft.followUpNote}` : ''}`,
             deadlineIso: dueDateIso,
             gmailMessageId,
-            calendarEventId,
-            taskId,
+            calendarEventId: ev.id,
+            taskId: task.id,
           });
 
           await createDeadlineDoc(uid, {
-            title: `${job.roleTitle} — ${job.company}`,
-            company: job.company,
+            title: `${workingJob.roleTitle} — ${workingJob.company}`,
+            company: workingJob.company,
             dueAtIso: new Date(dueDateIso).toISOString(),
             reminderMinutes: 60,
             alarmEnabled: true,
-            calendarEventId,
-            taskId,
+            calendarEventId: ev.id,
+            taskId: task.id,
           });
+
+          recordJobFeedback(uid, workingJob, 'applied');
+          setLearningVersion((v) => v + 1);
 
           setCompletedMeta((prev) => ({
             ...prev,
             [key]: {
               channelLabel,
-              applyUrl: job.applyUrl,
+              applyUrl: workingJob.applyUrl,
               gmailSentUrl,
-              sentToRecruiter: hasDirectEmail,
-              copiedPacket,
+              recipientEmail: targetRecipient,
             },
           }));
 
           onNotify(
-            hasDirectEmail
-              ? `Sent real Gmail with ${mandatoryResumePdf.filename} attached to ${targetRecipient}!`
-              : `Sent Gmail Application Packet with ${mandatoryResumePdf.filename} attached to ${targetRecipient} (now in Gmail Sent).`
+            `Sent Gmail to ${targetRecipient} with ${mandatoryResumePdf.filename} attached!`
           );
         } catch (err) {
           setSearchError(
@@ -487,26 +658,20 @@ export function DiscoverPortalsView({
         }
       };
 
-      // Mandatory explicit confirmation before mutating Gmail, Calendar, and Tasks
       const actionDetails: string[] = [
-        hasDirectEmail
-          ? `Gmail (Direct to Recruiter): Send email to ${targetRecipient} ("${emailSubject}")`
-          : `Gmail (Verified Application Packet): Send full cover letter, resume snapshot & portal apply link to ${targetRecipient} so it appears in your Gmail Sent folder (portal requires your login to finalize)`,
+        `Gmail To: ${targetRecipient} (${workingJob.emailSource || 'Verified recruiter address'})`,
+        `Subject: "${emailSubject}"`,
         `Mandatory Resume PDF Attachment: ${mandatoryResumePdf.filename} (${mandatoryResumePdf.sizeKb} KB · ${mandatoryResumePdf.hasPhoto ? 'includes uploaded photo' : 'ATS text layout'})`,
         `Google Calendar: Mark follow-up/deadline alarm on ${dueDateIso.slice(0, 10)}`,
-        `Google Tasks: Create follow-up checklist item for ${job.company}`,
+        `Google Tasks: Create follow-up checklist item for ${workingJob.company}`,
       ];
 
       setApplyingKey(null);
       onRequestConfirm({
-        title: hasDirectEmail
-          ? `Send Application + Resume PDF via Gmail to ${job.company}`
-          : `Send Gmail Packet + Resume PDF for ${job.company}`,
-        description: hasDirectEmail
-          ? `SRII AI Friend drafted your tailored email and generated ${mandatoryResumePdf.filename} for ${job.roleTitle}. Confirm to send via Gmail with the Resume PDF attached, sync Calendar & Tasks, and update your Live Tracker.`
-          : `${job.portalName} does not publish a public recruiter email. Confirm to send the ready-to-submit Application Packet with ${mandatoryResumePdf.filename} attached via your Gmail (saved in Gmail Sent), copy your cover letter, sync Calendar & Tasks, and open the portal listing.`,
+        title: `Send Application + Resume PDF to ${targetRecipient}`,
+        description: `SRII AI Friend verified ${workingJob.company}'s recruiting email (${targetRecipient}) and attached ${mandatoryResumePdf.filename}. Confirm to dispatch via Gmail, sync Calendar & Tasks, and update your Live Tracker.`,
         details: actionDetails,
-        confirmLabel: hasDirectEmail ? 'Confirm & Send via Gmail' : 'Confirm & Send Gmail Packet',
+        confirmLabel: `Send Gmail to ${targetRecipient}`,
         onConfirm: finalizeApplication,
       });
     } catch (err) {
@@ -531,7 +696,7 @@ export function DiscoverPortalsView({
         lat = pos.coords.latitude;
         lng = pos.coords.longitude;
       } catch {
-        // Fallback to city-based lookup with default coordinates
+        // Fallback to city-based lookup
       }
     }
 
@@ -558,13 +723,13 @@ export function DiscoverPortalsView({
         <div className="lg:col-span-7 p-6 lg:p-8 flex flex-col justify-between gap-5">
           <div>
             <p className="text-xs font-medium text-slate-500">
-              SRII AI Eligibility Engine · {selectedPortalIds.size || 10} priority portals active · College &amp; Fresher inclusive
+              Research AI + Adaptive Learning Matcher · {selectedPortalIds.size || 10} priority portals active
             </p>
             <h1 className="text-2xl lg:text-3xl font-bold text-slate-900 mt-1.5 tracking-tight">
               Eligible jobs &amp; internships matched to your resume
             </h1>
             <p className="text-sm text-slate-600 mt-2 max-w-xl leading-relaxed">
-              SRII AI Friend analyzes your resume skills, projects, and education stage — including college student internships and fresher (0–1 yr) roles — so you can apply in one tap and update live tracking instantly.
+              Uses career-domain filtering, semantic AI embeddings, adaptive feedback learning, and automatic recruiter email lookup so every match is apt and ready for direct Gmail delivery.
             </p>
           </div>
 
@@ -576,7 +741,7 @@ export function DiscoverPortalsView({
                 <p className="text-xs font-semibold text-slate-900 truncate">
                   {activeResume
                     ? `Active Resume: ${activeResume.title}${activeResume.atsScore ? ` · ATS ${activeResume.atsScore}/100` : ''}`
-                    : 'Using Profile Skills (Upload a resume for deeper eligibility scoring)'}
+                    : 'Using Profile Skills (Upload a resume for deeper semantic matching)'}
                 </p>
                 <p className="text-xs text-slate-600 truncate mt-0.5">
                   Stage: {profile?.experienceLevel || 'Student / Intern'} · Skills:{' '}
@@ -602,7 +767,7 @@ export function DiscoverPortalsView({
                   type="text"
                   value={query}
                   onChange={(e) => setQuery(e.target.value)}
-                  placeholder="e.g. Full-Stack Intern, SDE Fresher, Data Analyst"
+                  placeholder="e.g. Full-Stack Intern, React Developer, Data Analyst"
                   className="mt-1 w-full px-3.5 py-2 text-sm border border-slate-300 rounded-lg focus:outline-none focus:border-[#0B57D0]"
                 />
               </label>
@@ -612,7 +777,7 @@ export function DiscoverPortalsView({
                   type="text"
                   value={location}
                   onChange={(e) => setLocation(e.target.value)}
-                  placeholder="Bengaluru / Remote"
+                  placeholder="India / Bengaluru / Remote"
                   className="mt-1 w-full px-3.5 py-2 text-sm border border-slate-300 rounded-lg focus:outline-none focus:border-[#0B57D0]"
                 />
               </label>
@@ -668,7 +833,7 @@ export function DiscoverPortalsView({
                 className="inline-flex items-center gap-2 px-5 py-2.5 text-sm font-medium text-white bg-[#0B57D0] rounded-lg hover:bg-[#0842A0] transition-colors disabled:opacity-60 whitespace-nowrap"
               >
                 <Sparkles className="w-4 h-4" />
-                {searching ? 'Analyzing Resume & Portals...' : 'Analyze Resume & Find Eligible Jobs'}
+                {searching ? 'Researching & Ranking Matches...' : 'Research & Find Apt Jobs'}
               </button>
             </div>
           </div>
@@ -692,7 +857,7 @@ export function DiscoverPortalsView({
           <div className="absolute inset-0 bg-gradient-to-t from-slate-950/75 via-slate-950/20 to-transparent flex items-end p-6">
             <div className="text-white">
               <p className="text-xs text-slate-200">
-                Direct Gmail Send + Instant Portal Packet + Live Tracker
+                Semantic AI Matching · Adaptive Learning · Verified Recruiter Email Lookup
               </p>
               <p className="text-base font-semibold mt-0.5">
                 Naukri · LinkedIn · Internshala · Unstop · Wellfound · AICTE · 44 more
@@ -712,7 +877,7 @@ export function DiscoverPortalsView({
       {searching && (
         <div className="bg-white border border-slate-200 rounded-xl p-6 space-y-4">
           <p className="text-sm font-medium text-slate-700">
-            SRII AI Friend is analyzing your resume skills &amp; college/fresher eligibility across live job boards...
+            Researching live openings, running semantic embedding + career ontology scoring, filtering mismatches, and verifying recruiter emails...
           </p>
           <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
             {[1, 2, 3, 4].map((n) => (
@@ -724,13 +889,79 @@ export function DiscoverPortalsView({
 
       {!searching && (jobs.length > 0 || summaryNote) && (
         <section className="space-y-4">
+          {/* Adaptive AI & ML Model Intelligence Diagnostics Bar */}
+          <div className="bg-white border border-slate-200 rounded-xl px-5 py-4 space-y-3">
+            <div className="flex flex-wrap items-start justify-between gap-3">
+              <div className="flex items-start gap-2.5 min-w-0">
+                <Brain className="w-4 h-4 text-[#0B57D0] mt-0.5 shrink-0" />
+                <div className="text-xs text-slate-600 space-y-0.5">
+                  <p className="font-semibold text-slate-900">
+                    {matchingMeta?.engine || 'Bigram TF-IDF Ontology + Adaptive ML Learner'}
+                    {matchingMeta?.primaryDomain ? ` · Track: ${matchingMeta.primaryDomain}` : ''}
+                    {cachedScanAt > 0 ? ` · Memory cached ${formatRelativeSyncTime(cachedScanAt)}` : ''}
+                  </p>
+                  <p>
+                    {matchingMeta?.filteredOutCount
+                      ? `${matchingMeta.filteredOutCount} irrelevant/senior/region-locked roles filtered out · `
+                      : ''}
+                    ML Model Confidence: <span className="font-mono font-semibold text-slate-900">{modelDiagnostics.confidencePct}%</span> (
+                    {modelDiagnostics.positiveCount} positive, {modelDiagnostics.negativeCount} dismissed signals with recency decay)
+                  </p>
+                </div>
+              </div>
+              {(learningSignals.positiveCount > 0 || learningSignals.negativeCount > 0) && (
+                <button
+                  type="button"
+                  onClick={handleResetLearning}
+                  className="inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium text-slate-600 bg-slate-50 border border-slate-200 rounded-md hover:bg-slate-100 whitespace-nowrap"
+                >
+                  <RotateCcw className="w-3 h-3" />
+                  Reset Learned Model
+                </button>
+              )}
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 pt-2 border-t border-slate-100 text-xs">
+              <div>
+                <p className="text-[11px] uppercase tracking-wider font-semibold text-slate-400">
+                  Boosted Skills (ML)
+                </p>
+                <p className="text-slate-700 mt-0.5 truncate">
+                  {modelDiagnostics.topSkills.length > 0
+                    ? modelDiagnostics.topSkills.map((s) => `${s.skill} (+${s.weight.toFixed(1)})`).join(' · ')
+                    : 'Tap 👍 or Save/Apply to train skill weights'}
+                </p>
+              </div>
+              <div>
+                <p className="text-[11px] uppercase tracking-wider font-semibold text-slate-400">
+                  Preferred Tracks
+                </p>
+                <p className="text-slate-700 mt-0.5 truncate">
+                  {modelDiagnostics.topDomains.length > 0
+                    ? modelDiagnostics.topDomains.map((d) => d.id.replace('_', ' ')).join(' · ')
+                    : matchingMeta?.primaryDomain || 'Adapting from resume & search'}
+                </p>
+              </div>
+              <div>
+                <p className="text-[11px] uppercase tracking-wider font-semibold text-slate-400">
+                  Auto-Demoted Signals
+                </p>
+                <p className="text-slate-700 mt-0.5 truncate">
+                  {modelDiagnostics.avoidedTokens.length > 0
+                    ? modelDiagnostics.avoidedTokens.join(', ')
+                    : 'None yet (tap 👎 on mismatched roles)'}
+                </p>
+              </div>
+            </div>
+          </div>
+
           <div className="flex flex-wrap items-center justify-between gap-4">
             <div>
               <h2 className="text-lg font-semibold text-slate-900">
-                Eligible Opportunities Matched to Your Resume ({filteredJobs.length})
+                Apt Opportunities Matched to Your Resume ({filteredJobs.length})
               </h2>
               <p className="text-xs text-slate-500 mt-0.5 font-mono tabular-nums">
-                {sources.length} verified web sources · {appliedKeys.size} tracked live in Applications
+                {sources.length} verified sources · {appliedKeys.size} tracked live in Applications
               </p>
             </div>
 
@@ -740,7 +971,7 @@ export function DiscoverPortalsView({
                   { id: 'all' as EligibilityFilter, label: `All (${jobs.length})` },
                   { id: 'college' as EligibilityFilter, label: 'College Internships' },
                   { id: 'fresher' as EligibilityFilter, label: 'Fresher (0-1 yrs)' },
-                  { id: 'direct_email' as EligibilityFilter, label: 'Direct Email' },
+                  { id: 'direct_email' as EligibilityFilter, label: 'Verified Email Ready' },
                 ].map((tab) => (
                   <button
                     key={tab.id}
@@ -776,7 +1007,7 @@ export function DiscoverPortalsView({
           {filteredJobs.length === 0 ? (
             <div className="bg-white border border-slate-200 rounded-xl p-8 text-center">
               <p className="text-sm text-slate-600">
-                No listings in this sub-filter. Switch back to All ({jobs.length}) to see every eligible opportunity.
+                No listings in this sub-filter. Switch back to All ({jobs.length}) to see every apt opportunity.
               </p>
             </div>
           ) : (
@@ -787,8 +1018,14 @@ export function DiscoverPortalsView({
                 const isApplied = Boolean(trackedApp);
                 const isSaved = savedKeys.has(key);
                 const isApplying = applyingKey === key;
+                const isFetchingEmail = fetchingEmailKey === key;
                 const justCompleted = completedMeta[key];
-                const hasDirectEmail = Boolean(job.applyEmail && job.applyEmail.includes('@'));
+                const isLiked = likedKeySet.has(key);
+                const hasVerifiedEmail = Boolean(
+                  job.applyEmail &&
+                    job.applyEmail.includes('@') &&
+                    job.applyEmail.toLowerCase() !== selfEmailLower
+                );
 
                 return (
                   <article
@@ -798,35 +1035,63 @@ export function DiscoverPortalsView({
                     <div>
                       <div className="flex items-start justify-between gap-3">
                         <div className="min-w-0">
-                          <h3 className="text-base font-semibold text-slate-900 leading-snug">
-                            {job.roleTitle}
-                          </h3>
+                          <div className="flex flex-wrap items-center gap-2">
+                            <h3 className="text-base font-semibold text-slate-900 leading-snug">
+                              {job.roleTitle}
+                            </h3>
+                            <button
+                              type="button"
+                              onClick={() => setJdPreviewJob(job)}
+                              className="inline-flex items-center gap-1 px-2 py-0.5 text-[11px] font-medium text-[#0B57D0] bg-blue-50 border border-blue-200 rounded-md hover:bg-blue-100 transition-colors whitespace-nowrap"
+                              title="Open formatted Job Description & A4 PDF preview"
+                            >
+                              <FileText className="w-3 h-3" />
+                              JD &amp; PDF Preview
+                            </button>
+                          </div>
                           <p className="text-sm font-medium text-slate-700 mt-0.5">
                             {job.company}
                           </p>
                         </div>
-                        <div className="flex items-center gap-2 shrink-0">
+                        <div className="flex items-center gap-1.5 shrink-0">
                           {typeof job.eligibilityScore === 'number' && (
                             <span className="text-xs font-mono font-semibold tabular-nums text-emerald-700">
-                              {job.eligibilityScore}% Eligible
+                              {job.eligibilityScore}% Match
                             </span>
                           )}
-                          {job.applyUrl && (
-                            <a
-                              href={job.applyUrl}
-                              target="_blank"
-                              rel="noopener noreferrer"
-                              aria-label={`Open ${job.roleTitle} on ${job.portalName}`}
-                              className="p-1 text-slate-500 hover:text-[#0B57D0] transition-colors"
-                            >
-                              <ArrowUpRight className="w-4 h-4" />
-                            </a>
-                          )}
+                          <button
+                            type="button"
+                            onClick={() => handleFeedback(job, 'like')}
+                            title="Good match — train model to prioritize similar roles"
+                            aria-label={`Mark ${job.roleTitle} as good match`}
+                            className={`p-1.5 rounded-md border transition-colors ${
+                              isLiked
+                                ? 'bg-emerald-50 border-emerald-200 text-emerald-700'
+                                : 'bg-white border-slate-200 text-slate-400 hover:text-emerald-700 hover:border-emerald-200'
+                            }`}
+                          >
+                            <ThumbsUp className="w-3.5 h-3.5" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handleFeedback(job, 'dismiss')}
+                            title="Not relevant — hide & train model to avoid similar roles"
+                            aria-label={`Dismiss ${job.roleTitle} as not relevant`}
+                            className="p-1.5 rounded-md border border-slate-200 bg-white text-slate-400 hover:text-red-600 hover:border-red-200 transition-colors"
+                          >
+                            <ThumbsDown className="w-3.5 h-3.5" />
+                          </button>
                         </div>
                       </div>
 
                       <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-slate-500 mt-2">
                         <span className="font-medium text-slate-800">{job.portalName}</span>
+                        {job.matchDomain && (
+                          <>
+                            <span aria-hidden="true">·</span>
+                            <span className="text-slate-700 font-medium">{job.matchDomain}</span>
+                          </>
+                        )}
                         {job.eligibilityTier && (
                           <>
                             <span aria-hidden="true">·</span>
@@ -849,8 +1114,48 @@ export function DiscoverPortalsView({
                         )}
                       </div>
 
+                      {/* Compact Formatted Job Description Summary directly below Job Title */}
+                      <div className="mt-3 p-3 bg-slate-50 border border-slate-200/80 rounded-lg space-y-1">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-[11px] font-semibold uppercase tracking-wider text-slate-500">
+                            Formatted Job Description
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => setJdPreviewJob(job)}
+                            className="text-[11px] font-medium text-[#0B57D0] hover:underline"
+                          >
+                            Preview Full JD PDF →
+                          </button>
+                        </div>
+                        <p className="text-xs text-slate-700 leading-relaxed line-clamp-2">
+                          {buildCompactJdSnippet(job)}
+                        </p>
+                      </div>
+
+                      {/* Transparent ML Match Breakdown */}
+                      {job.matchBreakdown && (
+                        <div className="mt-2.5 flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] font-mono text-slate-500">
+                          <span>
+                            Skills <strong className="text-slate-800">{job.matchBreakdown.skillPct}%</strong>
+                          </span>
+                          <span>
+                            Domain <strong className="text-slate-800">{job.matchBreakdown.domainPct}%</strong>
+                          </span>
+                          <span>
+                            TF-IDF <strong className="text-slate-800">{job.matchBreakdown.contextPct}%</strong>
+                          </span>
+                          {job.matchBreakdown.learningDelta !== 0 && (
+                            <span className={job.matchBreakdown.learningDelta > 0 ? 'text-emerald-700' : 'text-amber-700'}>
+                              ML {job.matchBreakdown.learningDelta > 0 ? '+' : ''}
+                              {job.matchBreakdown.learningDelta}
+                            </span>
+                          )}
+                        </div>
+                      )}
+
                       {job.eligibilitySummary && (
-                        <p className="text-xs font-medium text-slate-800 mt-3 leading-relaxed">
+                        <p className="text-xs font-medium text-slate-800 mt-2.5 leading-relaxed">
                           Eligibility: {job.eligibilitySummary}
                         </p>
                       )}
@@ -860,7 +1165,7 @@ export function DiscoverPortalsView({
                       </p>
 
                       {(job.matchedSkills?.length || job.requiredSkills?.length) ? (
-                        <p className="text-xs text-slate-500 mt-2.5">
+                        <p className="text-xs text-slate-500 mt-2">
                           Matched skills:{' '}
                           <span className="text-slate-800">
                             {(job.matchedSkills?.length ? job.matchedSkills : job.requiredSkills).join(' · ')}
@@ -874,20 +1179,76 @@ export function DiscoverPortalsView({
                         </p>
                       ) : null}
 
-                      <p className="text-xs text-slate-500 mt-2 inline-flex items-center gap-1.5">
-                        {hasDirectEmail ? (
-                          <>
-                            <Mail className="w-3.5 h-3.5 text-emerald-700" />
-                            <span className="text-emerald-700 font-medium">
-                              Direct Gmail ready ({job.applyEmail})
+                      {/* Explicit Recruiter To: Address Status or On-Demand Auto-Fetch */}
+                      <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
+                        {hasVerifiedEmail ? (
+                          <span className="inline-flex items-center gap-1.5 text-emerald-700 font-medium">
+                            <Mail className="w-3.5 h-3.5 shrink-0" />
+                            <span>
+                              To: <span className="font-mono">{job.applyEmail}</span>
+                              {job.emailSource ? ` (${job.emailSource})` : ''}
                             </span>
-                          </>
-                        ) : (
-                          <span>
-                            Channel: {job.applyChannel || 'Portal Apply'} · Auto cover letter + clipboard packet + Live Tracker
                           </span>
+                        ) : (
+                          <div className="flex flex-wrap items-center gap-2 text-slate-500">
+                            <span>Portal listing — recruiter email not yet fetched</span>
+                            <button
+                              type="button"
+                              onClick={() => void handleFetchEmailForCard(job)}
+                              disabled={isFetchingEmail}
+                              className="inline-flex items-center gap-1 text-[#0B57D0] font-medium hover:underline disabled:opacity-60"
+                            >
+                              <Search className="w-3 h-3" />
+                              {isFetchingEmail ? 'Fetching...' : 'Fetch Recruiter Email'}
+                            </button>
+                          </div>
                         )}
-                      </p>
+                      </div>
+                    </div>
+
+                    {/* ALWAYS-VISIBLE Verified Source Credibility Strip directly above One-Tap Apply */}
+                    <div className="px-3 py-2 bg-blue-50/60 border border-blue-100 rounded-lg flex flex-wrap items-center justify-between gap-2 text-xs">
+                      <span className="inline-flex items-center gap-1.5 font-medium text-slate-700">
+                        <ShieldCheck className="w-3.5 h-3.5 text-[#0B57D0] shrink-0" />
+                        <span>Verified Source:</span>
+                      </span>
+                      <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+                        {job.applyUrl && (
+                          <a
+                            href={job.applyUrl}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="inline-flex items-center gap-1 font-semibold text-[#0B57D0] hover:underline"
+                          >
+                            Official Listing ({getDisplayHost(job.applyUrl) || job.portalName})
+                            <ArrowUpRight className="w-3 h-3" />
+                          </a>
+                        )}
+                        {job.sourceUri && job.sourceUri !== job.applyUrl && (
+                          <a
+                            href={job.sourceUri}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="inline-flex items-center gap-1 text-slate-600 hover:text-[#0B57D0] hover:underline"
+                          >
+                            {job.portalName} Feed
+                            <ExternalLink className="w-3 h-3" />
+                          </a>
+                        )}
+                        {job.careersPageUrl &&
+                          job.careersPageUrl !== job.applyUrl &&
+                          job.careersPageUrl !== job.sourceUri && (
+                            <a
+                              href={job.careersPageUrl}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="inline-flex items-center gap-1 text-slate-600 hover:text-[#0B57D0] hover:underline"
+                            >
+                              Company Careers
+                              <ExternalLink className="w-3 h-3" />
+                            </a>
+                          )}
+                      </div>
                     </div>
 
                     {/* Completion status bar right after One-Tap Apply */}
@@ -897,8 +1258,8 @@ export function DiscoverPortalsView({
                           <span className="inline-flex items-center gap-1.5 font-semibold">
                             <CheckCircle2 className="w-3.5 h-3.5 text-emerald-700" />
                             {trackedApp?.gmailMessageId || justCompleted?.gmailSentUrl
-                              ? 'Sent via Gmail & Updated in Live Tracker'
-                              : 'Logged in Live Tracker (Gmail Not Sent Yet)'}
+                              ? 'Sent to Recruiter via Gmail & Tracked Live'
+                              : 'Logged in Live Tracker'}
                           </span>
                           <button
                             type="button"
@@ -911,8 +1272,8 @@ export function DiscoverPortalsView({
                         <p className="text-emerald-800">
                           {justCompleted?.channelLabel ||
                             (trackedApp?.gmailMessageId
-                              ? `Verified in Gmail Sent (${trackedApp.applyEmail || userEmail})`
-                              : `Logged on ${job.portalName} — click Customize to send via Gmail`)}
+                              ? `Sent to ${trackedApp.applyEmail || 'recruiter'} — verified in Gmail Sent`
+                              : `Tracked on ${job.portalName}`)}
                         </p>
                         <div className="flex flex-wrap items-center gap-3 pt-0.5">
                           {(justCompleted?.gmailSentUrl || trackedApp?.gmailMessageId) && (
@@ -941,11 +1302,6 @@ export function DiscoverPortalsView({
                               <ArrowUpRight className="w-3 h-3" />
                             </a>
                           )}
-                          {justCompleted?.copiedPacket && (
-                            <span className="inline-flex items-center gap-1 text-emerald-700">
-                              <Copy className="w-3 h-3" /> Cover letter copied
-                            </span>
-                          )}
                         </div>
                       </div>
                     )}
@@ -970,7 +1326,7 @@ export function DiscoverPortalsView({
                           type="button"
                           onClick={() => onOneTapApply(job)}
                           className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 whitespace-nowrap"
-                          title="Customize cover letter or add recruiter email before sending"
+                          title="Customize cover letter, fetch/edit recruiter email, or download Resume PDF"
                         >
                           <SlidersHorizontal className="w-3.5 h-3.5" />
                           Customize
@@ -988,15 +1344,15 @@ export function DiscoverPortalsView({
                           <button
                             type="button"
                             onClick={() => void handleInstantOneTapApply(job)}
-                            disabled={Boolean(applyingKey)}
+                            disabled={Boolean(applyingKey) || isFetchingEmail}
                             className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-medium text-white bg-[#0B57D0] rounded-lg hover:bg-[#0842A0] transition-colors disabled:opacity-60 whitespace-nowrap"
                           >
                             <Zap className="w-3.5 h-3.5" />
                             {isApplying
-                              ? 'Applying...'
-                              : hasDirectEmail
+                              ? 'Fetching Email & Preparing...'
+                              : hasVerifiedEmail
                                 ? 'One-Tap Email Apply'
-                                : 'One-Tap Apply'}
+                                : 'Fetch Email & Apply'}
                           </button>
                         )}
                       </div>
@@ -1030,7 +1386,7 @@ export function DiscoverPortalsView({
         </section>
       )}
 
-      {/* Nearby Hiring Hubs & Tech Parks (Google Maps Grounding) */}
+      {/* Nearby Hiring Hubs & Tech Parks */}
       <section className="bg-white border border-slate-200 rounded-xl p-6 space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-4">
           <div>
@@ -1038,7 +1394,7 @@ export function DiscoverPortalsView({
               Nearby Hiring Hubs, Tech Parks &amp; Walk-In Centers
             </h2>
             <p className="text-sm text-slate-600 mt-0.5">
-              Powered by Google Maps Grounding to pinpoint real employer campuses, startup incubators, and commute corridors.
+              Pinpoints real employer campuses, startup incubators, and commute corridors near your target city.
             </p>
           </div>
           <div className="flex items-center gap-2">
@@ -1101,7 +1457,7 @@ export function DiscoverPortalsView({
         )}
       </section>
 
-      {/* Complete 50-Portal Training & Fetching Directory */}
+      {/* Complete 50-Portal Directory */}
       <section className="bg-white border border-slate-200 rounded-xl p-6 space-y-5">
         <div className="flex flex-wrap items-end justify-between gap-4">
           <div>
@@ -1234,6 +1590,15 @@ export function DiscoverPortalsView({
           </table>
         </div>
       </section>
+
+      {/* Formatted Job Description & Live A4 PDF Preview Modal */}
+      <JobDescriptionPdfModal
+        open={Boolean(jdPreviewJob)}
+        job={jdPreviewJob}
+        activeResume={activeResume}
+        onClose={() => setJdPreviewJob(null)}
+        onOneTapApply={(targetJob) => void handleInstantOneTapApply(targetJob)}
+      />
     </div>
   );
 }

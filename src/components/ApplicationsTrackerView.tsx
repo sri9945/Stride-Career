@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import {
   ArrowUpRight,
   Calendar,
@@ -13,6 +13,7 @@ import {
 } from 'lucide-react';
 import { getPortalStatusUrl } from '../data/portals';
 import { analyzeGmailFeedbackWithAI } from '../lib/aiApi';
+import { refreshWorkspaceMemoryOnly } from '../lib/firebase';
 import { deleteApplicationDoc, updateApplicationDoc } from '../lib/store';
 import {
   fetchCareerGmailUpdates,
@@ -20,6 +21,7 @@ import {
   getGmailSentUrl,
   type GmailMessagePreview,
 } from '../lib/workspace';
+import { loadWorkspaceMemory, updateWorkspaceMemory } from '../lib/workspaceCache';
 import type { ApplicationDoc, ApplicationStatus } from '../types';
 
 interface Props {
@@ -57,17 +59,34 @@ export function ApplicationsTrackerView({
   const [expandedId, setExpandedId] = useState<string | null>(null);
   const [editingFeedback, setEditingFeedback] = useState<Record<string, string>>({});
 
-  // Gmail real-time inbox + Sent Box verification state
+  // Gmail real-time inbox + Sent Box verification state (hydrated from local memory cache)
   const [scanningInbox, setScanningInbox] = useState(false);
   const [checkingSent, setCheckingSent] = useState(false);
   const [inboxError, setInboxError] = useState('');
-  const [gmailEmails, setGmailEmails] = useState<GmailMessagePreview[]>([]);
-  const [sentEmails, setSentEmails] = useState<GmailMessagePreview[]>([]);
-  const [sentCheckedOnce, setSentCheckedOnce] = useState(false);
+  const [gmailEmails, setGmailEmails] = useState<GmailMessagePreview[]>(
+    () => loadWorkspaceMemory(uid).careerUpdates
+  );
+  const [sentEmails, setSentEmails] = useState<GmailMessagePreview[]>(
+    () => loadWorkspaceMemory(uid).sentEmails
+  );
+  const [sentCheckedOnce, setSentCheckedOnce] = useState(
+    () => loadWorkspaceMemory(uid).sentEmails.length > 0
+  );
   const [inboxSummary, setInboxSummary] = useState('');
   const [inboxInsights, setInboxInsights] = useState<
     Array<{ companyOrSender: string; detectedStatus: string; actionItem: string; urgency: string }>
   >([]);
+
+  useEffect(() => {
+    const snap = loadWorkspaceMemory(uid);
+    if (snap.sentEmails.length > 0) {
+      setSentEmails(snap.sentEmails);
+      setSentCheckedOnce(true);
+    }
+    if (snap.careerUpdates.length > 0) {
+      setGmailEmails(snap.careerUpdates);
+    }
+  }, [uid]);
 
   const filtered = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -106,19 +125,33 @@ export function ApplicationsTrackerView({
   };
 
   const handleVerifySentBox = async () => {
-    if (!accessToken) {
-      onRequireReconnect();
-      return;
-    }
     setCheckingSent(true);
     setInboxError('');
     try {
-      const sent = await fetchSentApplicationEmails(accessToken);
+      let activeToken = accessToken;
+      if (!activeToken) {
+        const mem = await refreshWorkspaceMemoryOnly();
+        activeToken = mem.token;
+      }
+      if (!activeToken) {
+        const cachedSent = loadWorkspaceMemory(uid).sentEmails;
+        if (cachedSent.length > 0) {
+          setSentEmails(cachedSent);
+          setSentCheckedOnce(true);
+          onNotify(`Loaded ${cachedSent.length} sent emails from Workspace memory cache.`);
+        } else {
+          onRequireReconnect();
+        }
+        return;
+      }
+      const sent = await fetchSentApplicationEmails(activeToken);
       setSentEmails(sent);
       setSentCheckedOnce(true);
+      const now = Date.now();
+      updateWorkspaceMemory(uid, { sentEmails: sent, lastGmailSyncAt: now, lastSyncedAt: now });
       onNotify(
         sent.length > 0
-          ? `Verified ${sent.length} recent sent emails directly from your Gmail Sent folder.`
+          ? `Verified & cached ${sent.length} recent sent emails directly from your Gmail Sent folder.`
           : 'Checked your Gmail Sent folder — no application emails found yet. Use Send via Gmail on any row below!'
       );
     } catch (err) {
@@ -129,20 +162,40 @@ export function ApplicationsTrackerView({
   };
 
   const handleScanGmail = async () => {
-    if (!accessToken) {
-      onRequireReconnect();
-      return;
-    }
     setScanningInbox(true);
     setInboxError('');
     try {
+      let activeToken = accessToken;
+      if (!activeToken) {
+        const mem = await refreshWorkspaceMemoryOnly();
+        activeToken = mem.token;
+      }
+      if (!activeToken) {
+        const snap = loadWorkspaceMemory(uid);
+        if (snap.careerUpdates.length > 0 || snap.sentEmails.length > 0) {
+          setGmailEmails(snap.careerUpdates);
+          setSentEmails(snap.sentEmails);
+          setSentCheckedOnce(snap.sentEmails.length > 0);
+          onNotify('Loaded recent Gmail updates from local Workspace memory cache.');
+        } else {
+          onRequireReconnect();
+        }
+        return;
+      }
       const [messages, sent] = await Promise.all([
-        fetchCareerGmailUpdates(accessToken),
-        fetchSentApplicationEmails(accessToken),
+        fetchCareerGmailUpdates(activeToken),
+        fetchSentApplicationEmails(activeToken),
       ]);
       setGmailEmails(messages);
       setSentEmails(sent);
       setSentCheckedOnce(true);
+      const now = Date.now();
+      updateWorkspaceMemory(uid, {
+        careerUpdates: messages,
+        sentEmails: sent,
+        lastGmailSyncAt: now,
+        lastSyncedAt: now,
+      });
 
       if (messages.length === 0) {
         setInboxSummary('No recruiter or portal confirmation replies detected in the last 45 days.');
@@ -152,7 +205,7 @@ export function ApplicationsTrackerView({
         setInboxSummary(analysis.summary || '');
         setInboxInsights(analysis.insights || []);
       }
-      onNotify(`Synced ${messages.length} inbox updates & ${sent.length} Gmail Sent items.`);
+      onNotify(`Synced & cached ${messages.length} inbox updates & ${sent.length} Gmail Sent items.`);
     } catch (err) {
       setInboxError(err instanceof Error ? err.message : 'Unable to scan Gmail.');
     } finally {
@@ -196,7 +249,7 @@ export function ApplicationsTrackerView({
               Gmail Sent Proof &amp; Real-Time Application Status Sync
             </h2>
             <p className="text-sm text-slate-600 mt-0.5 leading-relaxed">
-              Every One-Tap Apply sends a real email through your connected Gmail (either directly to the recruiter or as a verified Application Packet to your Gmail Sent folder). Because external portals block status checks without login, Stride tracks your live status automatically from portal confirmation &amp; recruiter reply emails in Gmail — plus gives direct links to each portal&apos;s Applied dashboard.
+              Every direct email application is sent straight to the verified company recruiter with your Resume PDF attached, and portal-only applications stay linked to the official source URL. Stride caches recent Gmail Sent proofs and tracks recruiter replies automatically.
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-2">

@@ -22,9 +22,21 @@ import {
 import {
   initAuthListener,
   reconnectGoogleWorkspace,
+  refreshWorkspaceMemoryOnly,
   signInWithGoogleWorkspace,
   signOutUser,
 } from './lib/firebase';
+import {
+  fetchCareerGmailUpdates,
+  fetchSentApplicationEmails,
+  listGoogleTasks,
+  listUpcomingCalendarEvents,
+} from './lib/workspace';
+import {
+  formatRelativeSyncTime,
+  loadWorkspaceMemory,
+  updateWorkspaceMemory,
+} from './lib/workspaceCache';
 import {
   ensureUserProfile,
   subscribeApplications,
@@ -105,6 +117,8 @@ function StrideAppInner() {
   const [accessToken, setAccessToken] = useState<string | null>(null);
   const [needsWorkspaceReconnect, setNeedsWorkspaceReconnect] = useState(false);
   const [signingIn, setSigningIn] = useState(false);
+  const [syncingMemory, setSyncingMemory] = useState(false);
+  const [lastMemorySyncAt, setLastMemorySyncAt] = useState(0);
   const [authError, setAuthError] = useState('');
 
   // Firestore real-time state
@@ -168,8 +182,12 @@ function StrideAppInner() {
       setApplications([]);
       setNotes([]);
       setDeadlines([]);
+      setLastMemorySyncAt(0);
       return;
     }
+
+    const mem = loadWorkspaceMemory(user.uid);
+    setLastMemorySyncAt(mem.lastSyncedAt);
 
     let unsubProfile: (() => void) | undefined;
     let unsubResumes: (() => void) | undefined;
@@ -260,23 +278,85 @@ function StrideAppInner() {
     }
   };
 
+  /**
+   * Cache-based memory updation (STRICTLY ZERO RELOGIN POPUP):
+   * Uses in-memory token, sibling-tab BroadcastChannel token, or silent GIS renewal
+   * to pull fresh Gmail/Calendar/Tasks into the local Workspace memory cache.
+   * If no live token is active yet, preserves and updates local cache without popping up Google login.
+   */
+  const handleSyncWorkspaceMemory = async (): Promise<void> => {
+    if (!user) return;
+    setSyncingMemory(true);
+    setAuthError('');
+    try {
+      const memResult = await refreshWorkspaceMemoryOnly();
+      const activeToken = memResult.token;
+      if (activeToken) {
+        setAccessToken(activeToken);
+        setNeedsWorkspaceReconnect(false);
+        const [events, tasks, sent, updates] = await Promise.all([
+          listUpcomingCalendarEvents(activeToken).catch(() => null),
+          listGoogleTasks(activeToken).catch(() => null),
+          fetchSentApplicationEmails(activeToken).catch(() => null),
+          fetchCareerGmailUpdates(activeToken).catch(() => null),
+        ]);
+        const now = Date.now();
+        const patch: Parameters<typeof updateWorkspaceMemory>[1] = { lastSyncedAt: now };
+        if (events) {
+          patch.calendarEvents = events;
+          patch.lastCalendarSyncAt = now;
+        }
+        if (tasks) {
+          patch.googleTasks = tasks;
+          patch.lastCalendarSyncAt = now;
+        }
+        if (sent) {
+          patch.sentEmails = sent;
+          patch.lastGmailSyncAt = now;
+        }
+        if (updates) {
+          patch.careerUpdates = updates;
+          patch.lastGmailSyncAt = now;
+        }
+        const saved = updateWorkspaceMemory(user.uid, patch);
+        setLastMemorySyncAt(saved.lastSyncedAt);
+        notify(
+          `Workspace memory updated silently (${saved.calendarEvents.length} events, ${saved.googleTasks.length} tasks, ${saved.sentEmails.length} sent emails).`
+        );
+      } else {
+        const cached = loadWorkspaceMemory(user.uid);
+        const saved = updateWorkspaceMemory(user.uid, {
+          lastSyncedAt: cached.lastSyncedAt || Date.now(),
+        });
+        setLastMemorySyncAt(saved.lastSyncedAt);
+        notify(
+          `Loaded Workspace from local memory cache (${saved.calendarEvents.length} events, ${saved.googleTasks.length} tasks, ${saved.sentEmails.length} sent emails) — no relogin required.`
+        );
+      }
+    } catch {
+      notify('Workspace memory cache is active locally — no relogin needed.');
+    } finally {
+      setSyncingMemory(false);
+    }
+  };
+
   const handleReconnectWorkspace = async (): Promise<string | null> => {
     setSigningIn(true);
     setAuthError('');
     try {
-      const res = await reconnectGoogleWorkspace();
+      const res = await reconnectGoogleWorkspace(false);
       setUser(res.user);
       const token = res.accessToken || null;
       setAccessToken(token);
       setNeedsWorkspaceReconnect(!token);
       notify(
         token
-          ? 'Reconnected Google Workspace (Gmail, Calendar, Tasks, Forms & Meet).'
-          : 'Google account refreshed, but Workspace permission was not granted.'
+          ? 'Google Workspace live session active (Gmail, Calendar, Tasks, Forms & Meet).'
+          : 'Google account verified, but Workspace permission was not granted.'
       );
       return token;
     } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Google Workspace reconnection was cancelled.';
+      const msg = err instanceof Error ? err.message : 'Google Workspace authorization was cancelled.';
       setAuthError(msg);
       notify(msg);
       return null;
@@ -559,21 +639,24 @@ function StrideAppInner() {
         <div className="p-4 border-t border-slate-200 space-y-2.5">
           <button
             type="button"
-            onClick={() => void handleReconnectWorkspace()}
-            disabled={signingIn}
+            onClick={() => void handleSyncWorkspaceMemory()}
+            disabled={syncingMemory}
+            title="Silently updates Workspace memory cache without opening a relogin popup"
             className={`w-full inline-flex items-center gap-2 px-3 py-2 text-xs font-medium rounded-lg border text-left transition-colors ${
-              needsWorkspaceReconnect || !accessToken
-                ? 'text-amber-900 bg-amber-50 border-amber-200 hover:bg-amber-100'
+              accessToken
+                ? 'text-emerald-800 bg-emerald-50/70 border-emerald-200 hover:bg-emerald-100/70'
                 : 'text-slate-700 bg-slate-50 border-slate-200 hover:bg-slate-100'
             }`}
           >
-            <RefreshCw className={`w-3.5 h-3.5 shrink-0 ${signingIn ? 'animate-spin' : ''}`} />
+            <RefreshCw className={`w-3.5 h-3.5 shrink-0 ${syncingMemory ? 'animate-spin' : ''}`} />
             <span className="truncate">
-              {signingIn
-                ? 'Reconnecting Workspace...'
-                : needsWorkspaceReconnect || !accessToken
-                  ? 'Reconnect Workspace & Calendar'
-                  : 'Workspace & Calendar Connected'}
+              {syncingMemory
+                ? 'Updating Memory...'
+                : accessToken
+                  ? `Workspace Synced · ${formatRelativeSyncTime(lastMemorySyncAt)}`
+                  : lastMemorySyncAt
+                    ? `Memory Cached · ${formatRelativeSyncTime(lastMemorySyncAt)}`
+                    : 'Update Workspace Memory'}
             </span>
           </button>
 
@@ -682,18 +765,23 @@ function StrideAppInner() {
           <div className="flex items-center gap-2.5 shrink-0">
             <button
               type="button"
-              onClick={() => void handleReconnectWorkspace()}
-              disabled={signingIn}
+              onClick={() => void handleSyncWorkspaceMemory()}
+              disabled={syncingMemory}
+              title="Silently updates Workspace memory cache without forcing a Google relogin popup"
               className={`hidden sm:inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border whitespace-nowrap ${
-                needsWorkspaceReconnect || !accessToken
-                  ? 'text-amber-900 bg-amber-50 border-amber-200 hover:bg-amber-100'
+                accessToken
+                  ? 'text-emerald-800 bg-emerald-50 border-emerald-200 hover:bg-emerald-100'
                   : 'text-slate-700 bg-white border-slate-300 hover:bg-slate-50'
               }`}
             >
-              <RefreshCw className={`w-3.5 h-3.5 ${signingIn ? 'animate-spin' : ''}`} />
-              {needsWorkspaceReconnect || !accessToken
-                ? 'Reconnect Workspace & Calendar'
-                : 'Refresh Workspace'}
+              <RefreshCw className={`w-3.5 h-3.5 ${syncingMemory ? 'animate-spin' : ''}`} />
+              {syncingMemory
+                ? 'Updating Memory...'
+                : accessToken
+                  ? 'Update Workspace Memory'
+                  : needsWorkspaceReconnect
+                    ? 'Memory Cached · Update'
+                    : 'Update Workspace Memory'}
             </button>
             <button
               type="button"

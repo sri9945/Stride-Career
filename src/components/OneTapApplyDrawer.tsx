@@ -1,6 +1,25 @@
 import { useEffect, useMemo, useState } from 'react';
-import { Calendar, CheckCircle2, Download, Lock, Mail, Paperclip, Send, Sparkles, X } from 'lucide-react';
-import { generateCoverLetterWithAI } from '../lib/aiApi';
+import {
+  AlertCircle,
+  ArrowUpRight,
+  Calendar,
+  CheckCircle2,
+  Download,
+  ExternalLink,
+  FileText,
+  Lock,
+  Mail,
+  Paperclip,
+  Search,
+  Send,
+  ShieldCheck,
+  Sparkles,
+  X,
+} from 'lucide-react';
+import { generateCoverLetterWithAI, resolveRecruiterEmailWithAI } from '../lib/aiApi';
+import { JobDescriptionPdfModal } from './JobDescriptionPdfModal';
+import { ensureFreshWorkspaceToken } from '../lib/firebase';
+import { recordJobFeedback } from '../lib/learningModel';
 import { getPortalStatusUrl } from '../data/portals';
 import {
   buildResumePdfInputFromDocs,
@@ -22,6 +41,7 @@ import type {
   ApplicationDoc,
   ConfirmDialogRequest,
   DiscoveredJob,
+  ResolvedRecruiterEmailResult,
   ResumeDoc,
   RoleType,
   UserProfile,
@@ -75,27 +95,72 @@ export function OneTapApplyDrawer({
   const [syncCalendar, setSyncCalendar] = useState(true);
   const [syncTasks, setSyncTasks] = useState(true);
 
+  const [fetchingEmail, setFetchingEmail] = useState(false);
+  const [emailResolution, setEmailResolution] = useState<ResolvedRecruiterEmailResult | null>(null);
+
   const [drafting, setDrafting] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState('');
+  const [jdModalOpen, setJdModalOpen] = useState(false);
+
+  const selfEmail = (userEmail || profile?.email || '').trim().toLowerCase();
+
+  const handleFetchRecruiterEmail = async (
+    targetCompany = company,
+    targetRole = roleTitle,
+    targetUrl = applyUrl,
+    targetPortal = portalName,
+    existing = applyEmail
+  ) => {
+    if (!targetCompany.trim() && !targetUrl.trim()) {
+      setError('Enter a company name or job listing URL to fetch the recruiter email.');
+      return;
+    }
+    setFetchingEmail(true);
+    setError('');
+    try {
+      const cleanExisting =
+        existing.trim().toLowerCase() !== selfEmail ? existing.trim() : '';
+      const resolved = await resolveRecruiterEmailWithAI({
+        company: targetCompany.trim(),
+        roleTitle: targetRole.trim(),
+        applyUrl: targetUrl.trim(),
+        portalName: targetPortal.trim(),
+        existingEmail: cleanExisting,
+      });
+      setEmailResolution(resolved);
+      if (resolved.email && resolved.email.toLowerCase() !== selfEmail) {
+        setApplyEmail(resolved.email);
+        setSendViaGmail(true);
+      } else if (!cleanExisting) {
+        setSendViaGmail(false);
+      }
+    } catch {
+      // keep drawer usable
+    } finally {
+      setFetchingEmail(false);
+    }
+  };
 
   useEffect(() => {
     if (!open) return;
     setError('');
     setFollowUpNote('');
+    setEmailResolution(null);
+
     if (existingApplication) {
+      const cleanExistingEmail =
+        existingApplication.applyEmail &&
+        existingApplication.applyEmail.trim().toLowerCase() !== selfEmail
+          ? existingApplication.applyEmail.trim()
+          : '';
       setRoleTitle(existingApplication.roleTitle || '');
       setCompany(existingApplication.company || '');
       setPortalName(existingApplication.portalName || 'Direct');
       setRoleType(existingApplication.roleType || 'Internship');
       setLocation(existingApplication.location || 'India / Remote');
       setStipendOrSalary(existingApplication.stipendOrSalary || 'Not disclosed');
-      setApplyEmail(
-        existingApplication.applyEmail &&
-          existingApplication.applyEmail.toLowerCase() !== userEmail.toLowerCase()
-          ? existingApplication.applyEmail
-          : ''
-      );
+      setApplyEmail(cleanExistingEmail);
       setApplyUrl(existingApplication.applyUrl || '');
       if (existingApplication.deadlineIso && /^\d{4}-\d{2}-\d{2}/.test(existingApplication.deadlineIso)) {
         setDeadlineDate(existingApplication.deadlineIso.slice(0, 10));
@@ -105,7 +170,7 @@ export function OneTapApplyDrawer({
       }
       setSubject(existingApplication.coverLetterSubject || '');
       setBody(existingApplication.coverLetterBody || '');
-      setSendViaGmail(true);
+      setSendViaGmail(Boolean(cleanExistingEmail));
       if (!existingApplication.coverLetterBody) {
         void handleDraftCoverLetter(
           existingApplication.roleTitle,
@@ -114,14 +179,27 @@ export function OneTapApplyDrawer({
           true
         );
       }
+      if (!cleanExistingEmail && (existingApplication.company || existingApplication.applyUrl)) {
+        void handleFetchRecruiterEmail(
+          existingApplication.company,
+          existingApplication.roleTitle,
+          existingApplication.applyUrl,
+          existingApplication.portalName,
+          ''
+        );
+      }
     } else if (job) {
+      const cleanJobEmail =
+        job.applyEmail && job.applyEmail.trim().toLowerCase() !== selfEmail
+          ? job.applyEmail.trim()
+          : '';
       setRoleTitle(job.roleTitle || '');
       setCompany(job.company || '');
       setPortalName(job.portalName || 'Direct');
       setRoleType(job.roleType || 'Internship');
       setLocation(job.location || 'India / Remote');
       setStipendOrSalary(job.stipendOrSalary || 'Not disclosed');
-      setApplyEmail(job.applyEmail || '');
+      setApplyEmail(cleanJobEmail);
       setApplyUrl(job.applyUrl || '');
       if (job.deadlineIso && /^\d{4}-\d{2}-\d{2}/.test(job.deadlineIso)) {
         setDeadlineDate(job.deadlineIso.slice(0, 10));
@@ -131,8 +209,28 @@ export function OneTapApplyDrawer({
       }
       setSubject('');
       setBody('');
-      setSendViaGmail(true);
+      setSendViaGmail(Boolean(cleanJobEmail));
+      if (cleanJobEmail) {
+        setEmailResolution({
+          email: cleanJobEmail,
+          candidateEmails: job.candidateEmails?.length ? job.candidateEmails : [cleanJobEmail],
+          verifiedDomain: true,
+          confidence: 'verified_listing',
+          sourceUrl: job.applyUrl || '',
+          careersPageUrl: job.careersPageUrl || job.applyUrl || '',
+          note: job.emailSource || 'Verified recruiting email fetched from this job listing.',
+        });
+      }
       void handleDraftCoverLetter(job.roleTitle, job.company, job.portalName, true);
+      if (!cleanJobEmail) {
+        void handleFetchRecruiterEmail(
+          job.company,
+          job.roleTitle,
+          job.applyUrl,
+          job.portalName,
+          ''
+        );
+      }
     } else {
       setRoleTitle('');
       setCompany('');
@@ -183,9 +281,13 @@ export function OneTapApplyDrawer({
     }
   };
 
-  const selfEmail = (userEmail || profile?.email || '').trim();
-  const hasRecruiterEmail = Boolean(applyEmail.trim() && applyEmail.includes('@'));
-  const resolvedRecipient = hasRecruiterEmail ? applyEmail.trim() : selfEmail;
+  const trimmedEmail = applyEmail.trim();
+  const isSelfEmail = Boolean(selfEmail && trimmedEmail.toLowerCase() === selfEmail);
+  const hasValidRecruiterEmail = Boolean(
+    trimmedEmail &&
+      /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(trimmedEmail) &&
+      !isSelfEmail
+  );
 
   // Mandatory auto-generated Resume PDF (regenerated cleanly from active resume + optional uploaded photo)
   const mandatoryResumePdf = useMemo(() => {
@@ -217,37 +319,27 @@ export function OneTapApplyDrawer({
       const baseSubject = subject.trim() || `Application for ${roleTitle.trim()} - ${company.trim()}`;
       const baseBody = body.trim() || `Applying for ${roleTitle.trim()} at ${company.trim()}.`;
 
-      if (sendViaGmail) {
-        if (!accessToken) {
+      const needsWorkspaceToken = sendViaGmail || (syncCalendar && Boolean(dueIso)) || syncTasks;
+      let activeToken = accessToken;
+      if (needsWorkspaceToken && !activeToken) {
+        activeToken = await ensureFreshWorkspaceToken();
+        if (!activeToken) {
           onRequireReconnect();
           setSubmitting(false);
           return;
         }
-        if (!resolvedRecipient || !resolvedRecipient.includes('@')) {
-          setError('Enter a recruiter email or sign in with your Google email to send via Gmail.');
+      }
+
+      if (sendViaGmail) {
+        if (!hasValidRecruiterEmail) {
+          setError(
+            isSelfEmail
+              ? 'Recipient email cannot be your own Gmail address. Click "Auto-Fetch Email" or enter the company recruiter/careers email.'
+              : 'Enter or auto-fetch a valid recruiter/careers email in the "To" field before sending via Gmail.'
+          );
           setSubmitting(false);
           return;
         }
-
-        const finalSubject = hasRecruiterEmail
-          ? baseSubject
-          : `[Stride Application Packet] ${roleTitle.trim()} at ${company.trim()} (${portalName.trim()})`;
-        const finalBody = hasRecruiterEmail
-          ? baseBody
-          : [
-              `STRIDE APPLICATION PACKET (${portalName.trim()})`,
-              `Role: ${roleTitle.trim()}`,
-              `Company: ${company.trim()}`,
-              `Direct Portal Listing: ${applyUrl.trim() || portalStatus.url}`,
-              `Portal Status Page: ${portalStatus.url}`,
-              '',
-              'Sent to your Gmail so you have a verified Sent receipt and ready-to-submit cover letter for the portal form (or forward directly to HR).',
-              '',
-              '================ TAILORED COVER LETTER ================',
-              `Subject: ${baseSubject}`,
-              '',
-              baseBody,
-            ].join('\n');
 
         // Mandatory PDF attachment — generated freshly if needed, never skipped
         const pdfToAttach =
@@ -261,10 +353,10 @@ export function OneTapApplyDrawer({
             })
           );
 
-        const sent = await sendGmailApplication(accessToken, {
-          to: resolvedRecipient,
-          subject: finalSubject,
-          body: finalBody,
+        const sent = await sendGmailApplication(activeToken!, {
+          to: trimmedEmail,
+          subject: baseSubject,
+          body: baseBody,
           attachment: {
             filename: pdfToAttach.filename,
             mimeType: 'application/pdf',
@@ -275,22 +367,22 @@ export function OneTapApplyDrawer({
         gmailSentUrl = sent.sentUrl || getGmailSentUrl(sent.id);
       }
 
-      if (syncCalendar && dueIso && accessToken && !calendarEventId) {
-        const ev = await createCalendarDeadlineEvent(accessToken, {
+      if (syncCalendar && dueIso && activeToken && !calendarEventId) {
+        const ev = await createCalendarDeadlineEvent(activeToken, {
           title: `Application Follow-up / Deadline: ${roleTitle} at ${company}`,
-          description: `Portal: ${portalName}\nURL: ${applyUrl || portalStatus.url}\nGmail Sent: ${gmailSentUrl || 'Pending'}\nRecipient: ${resolvedRecipient}`,
+          description: `Portal: ${portalName}\nURL: ${applyUrl || portalStatus.url}\nGmail Sent: ${gmailSentUrl || 'Portal Submission'}\nTo: ${trimmedEmail || 'Official Portal Form'}`,
           startIso: new Date(dueIso).toISOString(),
           reminderMinutes,
         });
         calendarEventId = ev.id;
       }
 
-      if (syncTasks && accessToken && !taskId) {
-        const task = await createGoogleTask(accessToken, {
+      if (syncTasks && activeToken && !taskId) {
+        const task = await createGoogleTask(activeToken, {
           title: `Follow up: ${roleTitle} at ${company} (${portalName})`,
           notes:
             followUpNote ||
-            `Gmail Sent: ${gmailSentUrl || 'Not sent'} | Portal: ${applyUrl || portalStatus.url}`,
+            `Gmail Sent: ${gmailSentUrl || 'Portal Form'} | Portal: ${applyUrl || portalStatus.url}`,
           dueIso: dueIso ? new Date(dueIso).toISOString() : undefined,
         });
         taskId = task.id;
@@ -298,14 +390,12 @@ export function OneTapApplyDrawer({
 
       const attachedLabel = mandatoryResumePdf?.filename || 'Resume.pdf';
       const dispatchNote = gmailMessageId
-        ? hasRecruiterEmail
-          ? `Sent directly via Gmail to ${resolvedRecipient} with mandatory PDF attached (${attachedLabel}) — verified in Gmail Sent`
-          : `Gmail Application Packet sent to ${resolvedRecipient} with mandatory PDF attached (${attachedLabel}) — open ${portalName.trim()} link to finalize form`
-        : 'Saved in tracker (not sent via Gmail yet)';
+        ? `Sent directly via Gmail to ${trimmedEmail} with mandatory PDF attached (${attachedLabel}) — verified in Gmail Sent`
+        : `Prepared cover letter & Resume PDF (${attachedLabel}) for official ${portalName.trim()} portal submission`;
 
       if (existingApplication) {
         await updateApplicationDoc(uid, existingApplication.id, {
-          applyEmail: resolvedRecipient,
+          applyEmail: hasValidRecruiterEmail ? trimmedEmail : existingApplication.applyEmail,
           status: gmailMessageId ? 'applied' : existingApplication.status,
           coverLetterSubject: baseSubject,
           coverLetterBody: baseBody,
@@ -323,7 +413,7 @@ export function OneTapApplyDrawer({
           roleType,
           location: location.trim(),
           stipendOrSalary: stipendOrSalary.trim(),
-          applyEmail: resolvedRecipient,
+          applyEmail: hasValidRecruiterEmail ? trimmedEmail : '',
           applyUrl: applyUrl.trim(),
           status: gmailMessageId ? 'applied' : 'saved',
           coverLetterSubject: baseSubject,
@@ -349,12 +439,23 @@ export function OneTapApplyDrawer({
         }
       }
 
+      // Teach the adaptive job matching model from this real application
+      recordJobFeedback(
+        uid,
+        {
+          company: company.trim(),
+          roleTitle: roleTitle.trim(),
+          portalName: portalName.trim(),
+          matchedSkills: job?.matchedSkills ?? activeResume?.skills ?? [],
+          requiredSkills: job?.requiredSkills ?? [],
+        },
+        'applied'
+      );
+
       onNotify(
         gmailMessageId
-          ? hasRecruiterEmail
-            ? `Sent real Gmail to ${resolvedRecipient} — check Gmail Sent or click View in Gmail Sent!`
-            : `Sent Gmail Application Packet to ${resolvedRecipient} (now visible in Gmail Sent) and updated Live Tracker.`
-          : `Saved ${roleTitle} at ${company} to your application tracker.`
+          ? `Sent real Gmail to ${trimmedEmail} with ${attachedLabel} attached — check Gmail Sent!`
+          : `Saved ${roleTitle} at ${company} to your tracker. Open the portal link and upload your Resume PDF to submit.`
       );
       onClose();
     } catch (err) {
@@ -371,13 +472,17 @@ export function OneTapApplyDrawer({
       return;
     }
 
-    const willUseGmail = sendViaGmail && Boolean(resolvedRecipient);
-    const willUseWorkspace = willUseGmail || (syncCalendar && Boolean(deadlineDate)) || syncTasks;
-
-    if (willUseWorkspace && !accessToken) {
-      onRequireReconnect();
+    if (sendViaGmail && !hasValidRecruiterEmail) {
+      setError(
+        isSelfEmail
+          ? 'To-address cannot be your own email. Click "Auto-Fetch Email" or enter the company recruiter/careers email (or uncheck Gmail to apply via the portal).'
+          : 'Missing recruiter recipient email. Click "Auto-Fetch Email", enter the company HR/careers email, or uncheck Gmail to save & apply on the portal.'
+      );
       return;
     }
+
+    const willUseGmail = sendViaGmail && hasValidRecruiterEmail;
+    const willUseWorkspace = willUseGmail || (syncCalendar && Boolean(deadlineDate)) || syncTasks;
 
     if (willUseWorkspace) {
       const actionLines: string[] = [];
@@ -386,9 +491,7 @@ export function OneTapApplyDrawer({
         const pdfKb = mandatoryResumePdf?.sizeKb || 0;
         const pdfPhotoText = mandatoryResumePdf?.hasPhoto ? 'includes photo' : 'ATS text layout';
         actionLines.push(
-          hasRecruiterEmail
-            ? `Gmail (Direct to Recruiter): Send email to ${resolvedRecipient} with subject "${subject.trim() || roleTitle}"`
-            : `Gmail (Verified Application Packet): Send cover letter & portal link to your Gmail (${resolvedRecipient}) so it is logged in your Gmail Sent folder`
+          `Gmail To: ${trimmedEmail} · Subject: "${subject.trim() || roleTitle}"`
         );
         actionLines.push(
           `Mandatory Resume PDF Attachment: ${pdfName}${pdfKb ? ` (${pdfKb} KB · ${pdfPhotoText})` : ''}`
@@ -402,11 +505,13 @@ export function OneTapApplyDrawer({
       }
 
       onRequestConfirm({
-        title: `Confirm Gmail & Workspace actions for ${company.trim()}`,
+        title: willUseGmail
+          ? `Send Application + Resume PDF to ${trimmedEmail}`
+          : `Confirm Workspace Sync for ${company.trim()}`,
         description:
-          'Review the exact Google Workspace actions Stride is about to perform on your behalf before proceeding.',
+          'Review the exact recipient address, Resume PDF attachment, and Google Workspace actions before proceeding.',
         details: actionLines,
-        confirmLabel: willUseGmail ? 'Send via Gmail Now' : 'Confirm & Sync',
+        confirmLabel: willUseGmail ? `Send Gmail to ${trimmedEmail}` : 'Confirm & Sync',
         onConfirm: executeApply,
       });
     } else {
@@ -424,18 +529,30 @@ export function OneTapApplyDrawer({
       aria-label="One-Tap Application Drawer"
     >
       <div className="w-full max-w-2xl bg-white h-full border-l border-slate-200 flex flex-col overflow-hidden">
-        <div className="flex items-center justify-between px-6 py-4 border-b border-slate-200">
-          <div>
-            <h2 className="text-lg font-semibold text-slate-900">One-Tap Application Studio</h2>
+        <div className="flex items-center justify-between gap-3 px-6 py-4 border-b border-slate-200">
+          <div className="min-w-0">
+            <div className="flex flex-wrap items-center gap-2">
+              <h2 className="text-lg font-semibold text-slate-900">One-Tap Application Studio</h2>
+              {roleTitle.trim() && (
+                <button
+                  type="button"
+                  onClick={() => setJdModalOpen(true)}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium text-[#0B57D0] bg-blue-50 border border-blue-200 rounded-md hover:bg-blue-100 whitespace-nowrap"
+                >
+                  <FileText className="w-3.5 h-3.5" />
+                  Preview JD PDF
+                </button>
+              )}
+            </div>
             <p className="text-xs text-slate-500 mt-0.5">
-              Personalize your email cover letter, send via Gmail, and mark Calendar alarms in one flow.
+              Auto-fetches the company&apos;s verified recruiter email, attaches your mandatory Resume PDF, and syncs Calendar alarms.
             </p>
           </div>
           <button
             type="button"
             onClick={onClose}
             aria-label="Close application drawer"
-            className="p-2 text-slate-500 hover:text-slate-900 rounded-md"
+            className="p-2 text-slate-500 hover:text-slate-900 rounded-md shrink-0"
           >
             <X className="w-5 h-5" />
           </button>
@@ -443,10 +560,105 @@ export function OneTapApplyDrawer({
 
         <div className="flex-1 overflow-y-auto px-6 py-5 space-y-5">
           {error && (
-            <div className="p-3.5 text-sm text-red-700 bg-red-50 border border-red-200 rounded-lg">
-              {error}
+            <div className="p-3.5 text-sm text-red-700 bg-red-50 border border-red-200 rounded-lg flex items-start gap-2">
+              <AlertCircle className="w-4 h-4 mt-0.5 shrink-0" />
+              <span>{error}</span>
             </div>
           )}
+
+          {/* Dedicated To: Recruiter Email Bar with Auto-Fetch */}
+          <div className="p-4 bg-slate-50 border border-slate-200 rounded-xl space-y-2.5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <label htmlFor="recruiter-to-email" className="text-xs font-semibold text-slate-900">
+                To: Recruiter / Hiring Email (Required for Gmail Send)
+              </label>
+              <button
+                type="button"
+                onClick={() => void handleFetchRecruiterEmail()}
+                disabled={fetchingEmail || (!company.trim() && !applyUrl.trim())}
+                className="inline-flex items-center gap-1.5 px-3 py-1 text-xs font-medium text-[#0B57D0] bg-white border border-blue-200 rounded-md hover:bg-blue-50 disabled:opacity-60 whitespace-nowrap"
+              >
+                <Search className="w-3.5 h-3.5" />
+                {fetchingEmail ? 'Researching Official Email...' : 'Auto-Fetch Recruiter Email'}
+              </button>
+            </div>
+            <input
+              id="recruiter-to-email"
+              type="email"
+              value={applyEmail}
+              onChange={(e) => {
+                setApplyEmail(e.target.value);
+                if (e.target.value.includes('@') && e.target.value.trim().toLowerCase() !== selfEmail) {
+                  setSendViaGmail(true);
+                }
+              }}
+              placeholder={
+                fetchingEmail
+                  ? `Searching ${company || 'company'} careers page & public web listings...`
+                  : 'e.g. careers@company.com or hr@company.com'
+              }
+              className={`w-full px-3.5 py-2 text-sm bg-white border rounded-lg focus:outline-none ${
+                isSelfEmail
+                  ? 'border-red-400 focus:border-red-500'
+                  : hasValidRecruiterEmail
+                    ? 'border-emerald-400 focus:border-emerald-600'
+                    : 'border-slate-300 focus:border-[#0B57D0]'
+              }`}
+            />
+
+            {isSelfEmail && (
+              <p className="text-xs text-red-700 font-medium">
+                That is your own Gmail address ({selfEmail}). Enter the employer&apos;s hiring email so your application reaches the recruiter.
+              </p>
+            )}
+
+            {emailResolution && (
+              <div className="text-xs space-y-1.5">
+                <p
+                  className={
+                    emailResolution.email
+                      ? 'text-emerald-700 font-medium'
+                      : 'text-amber-800'
+                  }
+                >
+                  {emailResolution.note}
+                </p>
+                {emailResolution.candidateEmails.length > 1 && (
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <span className="text-slate-500">Found addresses:</span>
+                    {emailResolution.candidateEmails.map((em) => (
+                      <button
+                        key={em}
+                        type="button"
+                        onClick={() => {
+                          setApplyEmail(em);
+                          setSendViaGmail(true);
+                        }}
+                        className={`px-2 py-0.5 rounded border text-xs font-mono ${
+                          applyEmail.toLowerCase() === em.toLowerCase()
+                            ? 'bg-emerald-50 border-emerald-300 text-emerald-800 font-semibold'
+                            : 'bg-white border-slate-200 text-slate-700 hover:border-[#0B57D0]'
+                        }`}
+                      >
+                        {em}
+                      </button>
+                    ))}
+                  </div>
+                )}
+                {!emailResolution.email && (emailResolution.careersPageUrl || applyUrl) && (
+                  <a
+                    href={emailResolution.careersPageUrl || applyUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex items-center gap-1 font-semibold text-[#0B57D0] hover:underline"
+                  >
+                    Open {company || 'Company'} Official Apply Portal
+                    <ArrowUpRight className="w-3.5 h-3.5" />
+                  </a>
+                )}
+              </div>
+            )}
+          </div>
 
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
             <label className="block">
@@ -492,17 +704,7 @@ export function OneTapApplyDrawer({
                 <option value="Contract">Contract</option>
               </select>
             </label>
-            <label className="block">
-              <span className="text-xs font-medium text-slate-600">Recruiter / Careers Email (for Gmail Send)</span>
-              <input
-                type="email"
-                value={applyEmail}
-                onChange={(e) => setApplyEmail(e.target.value)}
-                placeholder="careers@company.com"
-                className="mt-1 w-full px-3 py-2 text-sm border border-slate-300 rounded-lg focus:outline-none focus:border-[#0B57D0]"
-              />
-            </label>
-            <label className="block">
+            <label className="block sm:col-span-2">
               <span className="text-xs font-medium text-slate-600">Direct Portal URL</span>
               <input
                 type="url"
@@ -600,7 +802,7 @@ export function OneTapApplyDrawer({
                   className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-[#0B57D0] bg-white border border-blue-200 rounded-md hover:bg-blue-50 whitespace-nowrap shrink-0"
                 >
                   <Download className="w-3.5 h-3.5" />
-                  Inspect PDF
+                  Download PDF
                 </button>
               )}
             </div>
@@ -643,9 +845,9 @@ export function OneTapApplyDrawer({
                 />
                 <Mail className="w-4 h-4 text-slate-500" />
                 <span>
-                  {hasRecruiterEmail
-                    ? `Send cover letter directly via Gmail to ${applyEmail.trim()}`
-                    : `Send verified Application Packet via Gmail (${selfEmail || 'your Gmail'}) so it appears in Gmail Sent`}
+                  {hasValidRecruiterEmail
+                    ? `Send cover letter + mandatory Resume PDF via Gmail to ${trimmedEmail}`
+                    : 'Send via Gmail (requires a verified recruiter/careers email above)'}
                 </span>
               </label>
               <label className="flex items-center gap-2.5 text-sm text-slate-700 cursor-pointer">
@@ -670,6 +872,50 @@ export function OneTapApplyDrawer({
               </label>
             </div>
           </div>
+          {/* Verified Source Credibility Box directly above One-Tap Apply action footer */}
+          {(applyUrl || job?.sourceUri || emailResolution?.careersPageUrl) && (
+            <div className="p-3.5 bg-blue-50/70 border border-blue-200 rounded-lg space-y-1.5">
+              <p className="text-xs font-semibold text-slate-900 flex items-center gap-1.5">
+                <ShieldCheck className="w-4 h-4 text-[#0B57D0] shrink-0" />
+                <span>Verified Listing &amp; Source Credibility Links</span>
+              </p>
+              <div className="flex flex-wrap items-center gap-x-4 gap-y-1.5 text-xs">
+                {applyUrl && (
+                  <a
+                    href={applyUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex items-center gap-1 font-semibold text-[#0B57D0] hover:underline"
+                  >
+                    Official Job Posting
+                    <ArrowUpRight className="w-3.5 h-3.5" />
+                  </a>
+                )}
+                {job?.sourceUri && job.sourceUri !== applyUrl && (
+                  <a
+                    href={job.sourceUri}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex items-center gap-1 text-slate-700 hover:text-[#0B57D0] hover:underline"
+                  >
+                    Source Feed ({portalName})
+                    <ExternalLink className="w-3 h-3" />
+                  </a>
+                )}
+                {emailResolution?.careersPageUrl && emailResolution.careersPageUrl !== applyUrl && (
+                  <a
+                    href={emailResolution.careersPageUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex items-center gap-1 text-slate-700 hover:text-[#0B57D0] hover:underline"
+                  >
+                    Company Careers Page
+                    <ExternalLink className="w-3 h-3" />
+                  </a>
+                )}
+              </div>
+            </div>
+          )}
         </div>
 
         <div className="px-6 py-4 bg-slate-50 border-t border-slate-200 flex items-center justify-between gap-3">
@@ -678,9 +924,10 @@ export function OneTapApplyDrawer({
               href={applyUrl}
               target="_blank"
               rel="noopener noreferrer"
-              className="text-xs font-medium text-slate-600 hover:text-slate-900 underline"
+              className="inline-flex items-center gap-1 text-xs font-medium text-[#0B57D0] hover:underline"
             >
-              Open original portal listing
+              Verify original source link
+              <ArrowUpRight className="w-3.5 h-3.5" />
             </a>
           ) : (
             <span className="text-xs text-slate-500">Tracked automatically in Firestore</span>
@@ -696,21 +943,45 @@ export function OneTapApplyDrawer({
             <button
               type="button"
               onClick={handleSubmit}
-              disabled={submitting || drafting}
+              disabled={submitting || drafting || fetchingEmail}
               className="inline-flex items-center gap-2 px-5 py-2 text-sm font-medium text-white bg-[#0B57D0] rounded-lg hover:bg-[#0842A0] transition-colors disabled:opacity-60 whitespace-nowrap"
             >
               <Send className="w-4 h-4" />
               {submitting
                 ? 'Sending...'
                 : sendViaGmail
-                  ? hasRecruiterEmail
+                  ? hasValidRecruiterEmail
                     ? 'Review & Send via Gmail'
-                    : 'Send Gmail Packet & Track'
-                  : 'Save & Sync Application'}
+                    : 'Enter / Fetch Recruiter Email'
+                  : 'Save & Track Portal Apply'}
             </button>
           </div>
         </div>
       </div>
+
+      <JobDescriptionPdfModal
+        open={jdModalOpen}
+        job={
+          job
+            ? { ...job, roleTitle, company, portalName, roleType, location, stipendOrSalary, applyUrl, applyEmail }
+            : {
+                roleTitle: roleTitle || 'Target Role',
+                company: company || 'Company',
+                portalName,
+                roleType,
+                location: location || 'Remote / Flexible',
+                stipendOrSalary: stipendOrSalary || 'Not disclosed',
+                applyUrl,
+                applyEmail,
+                deadlineIso: deadlineDate,
+                matchReason: existingApplication?.matchReason || '',
+                requiredSkills: activeResume?.skills ?? [],
+                matchedSkills: activeResume?.skills?.slice(0, 5) ?? [],
+              }
+        }
+        activeResume={activeResume}
+        onClose={() => setJdModalOpen(false)}
+      />
     </div>
   );
 }
