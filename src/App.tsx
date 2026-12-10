@@ -394,45 +394,39 @@ function StrideAppInner() {
     setAutoScanToken((n) => n + 1);
   };
 
-  if (!authReady) {
-    return (
-      <div className="min-h-screen bg-[#F7F8FA] flex flex-col items-center justify-center gap-3">
-        <StrideLogo size="lg" />
-        <p className="text-sm text-slate-600">Loading Stride workspace...</p>
-      </div>
-    );
-  }
-
-  // --- Unauthenticated Publishable Landing Experience ---
+  // --- Public, Login-Free Homepage (renders immediately without an auth gate) ---
   if (!user) {
     return (
       <div className="min-h-screen bg-[#F7F8FA] text-slate-900">
         {/* Strict 3-Zone Top Bar Contract */}
         <header className="sticky top-0 z-30 bg-white/95 backdrop-blur border-b border-slate-200">
-          <div className="max-w-7xl mx-auto px-6 h-16 flex items-center justify-between gap-8">
+          <div className="max-w-7xl mx-auto px-6 h-16 flex items-center justify-between gap-6">
             <a href="#top" className="inline-flex items-center whitespace-nowrap shrink-0">
               <StrideLogo size="md" />
             </a>
-            <nav className="hidden md:flex items-center gap-7 text-sm font-medium text-slate-600">
-              <a href="#workflow" className="hover:text-slate-900 transition-colors whitespace-nowrap shrink-0">
-                How It Works
+            <nav className="hidden md:flex items-center gap-6 text-sm font-medium text-slate-600">
+              <a href="#purpose" className="hover:text-slate-900 transition-colors whitespace-nowrap shrink-0">
+                Purpose
               </a>
               <a href="#portals" className="hover:text-slate-900 transition-colors whitespace-nowrap shrink-0">
                 50 Portals
               </a>
-              <a href="#coaching" className="hover:text-slate-900 transition-colors whitespace-nowrap shrink-0">
-                AI Coaching
+              <a href="#google-apis" className="hover:text-slate-900 transition-colors whitespace-nowrap shrink-0">
+                Google APIs &amp; Safety
               </a>
-              <a href="#workspace" className="hover:text-slate-900 transition-colors whitespace-nowrap shrink-0">
-                Workspace
+              <a href="./privacy-policy/" className="hover:text-[#0B57D0] transition-colors whitespace-nowrap shrink-0">
+                Privacy Policy
+              </a>
+              <a href="./terms/" className="hover:text-[#0B57D0] transition-colors whitespace-nowrap shrink-0">
+                Terms
               </a>
             </nav>
             <div className="shrink-0">
               <button
                 type="button"
                 onClick={handleGoogleSignIn}
-                disabled={signingIn}
-                className="px-4 py-2 text-xs font-medium text-white bg-[#0B57D0] rounded-lg hover:bg-[#0842A0] transition-colors whitespace-nowrap shrink-0"
+                disabled={signingIn || !authReady}
+                className="px-4 py-2 text-xs font-medium text-white bg-[#0B57D0] rounded-lg hover:bg-[#0842A0] disabled:opacity-60 transition-colors whitespace-nowrap shrink-0"
               >
                 {signingIn ? 'Connecting...' : 'Sign in with Google'}
               </button>
@@ -442,16 +436,16 @@ function StrideAppInner() {
 
         <main id="top" className="max-w-7xl mx-auto px-6 py-12 lg:py-16 space-y-16">
           {/* Split Hero (items-stretch) */}
-          <section className="grid grid-cols-1 lg:grid-cols-12 gap-8 items-stretch">
+          <section id="purpose" className="grid grid-cols-1 lg:grid-cols-12 gap-8 items-stretch">
             <div className="lg:col-span-6 flex flex-col justify-center space-y-6">
               <p className="text-xs font-medium text-slate-500">
-                50 Indian & Global Portals · Gmail Automation · Live Voice Mock Interviews
+                Stride Career · Open Career Guide · 50 Job &amp; Internship Portals · Optional Google Workspace Sync
               </p>
               <h1 className="text-4xl lg:text-5xl font-bold tracking-tight text-slate-900 leading-[1.1]">
-                Your AI career friend for one-tap jobs &amp; internships
+                Stride Career — AI Career Companion for Resumes, Internships &amp; Jobs
               </h1>
               <p className="text-base text-slate-600 leading-relaxed max-w-xl">
-                Upload or build and deeply audit your resume, discover live openings across Naukri, LinkedIn, Internshala, Unstop, Wellfound, AICTE, and 44 more platforms, send tailored email cover letters straight through Gmail, and practice interviews aloud with SRII AI Friend.
+                <strong>Stride Career</strong> is a career preparation and job-application productivity platform built for college students, fresh graduates, and early-career professionals. Its purpose is to help job seekers author ATS-ready PDF resumes, discover live roles across 50 public hiring portals with verified source links and formatted Job Description PDFs, practice structured mock interviews, and optionally manage applications with Google Workspace.
               </p>
 
               {authError && (
@@ -461,20 +455,28 @@ function StrideAppInner() {
               )}
 
               <div className="flex flex-wrap items-center gap-4 pt-1">
+                <a
+                  href="#workflow"
+                  className="px-5 py-2.5 text-sm font-semibold text-white bg-[#0B57D0] rounded-lg hover:bg-[#0842A0] transition-colors whitespace-nowrap"
+                >
+                  Explore Stride Career
+                </a>
                 <GoogleSignInButton
                   onClick={handleGoogleSignIn}
-                  disabled={signingIn}
+                  disabled={signingIn || !authReady}
                   label={signingIn ? 'Signing in...' : 'Sign in with Google'}
                 />
-                <a
-                  href="#portals"
-                  className="text-sm font-medium text-slate-700 hover:text-[#0B57D0] transition-colors whitespace-nowrap"
-                >
-                  Browse all 50 supported portals
-                </a>
               </div>
-              <p className="text-xs text-slate-500">
-                Connects with your permission to Gmail, Google Calendar, Tasks, Forms, and Meet. Every outbound email or event asks for your confirmation first.
+              <p className="text-xs text-slate-500 leading-relaxed">
+                No login is required to browse our product overview, 50 supported hiring portals, Google API data disclosures,{' '}
+                <a href="./privacy-policy/" className="text-[#0B57D0] font-medium hover:underline">
+                  Privacy Policy
+                </a>
+                , or{' '}
+                <a href="./terms/" className="text-[#0B57D0] font-medium hover:underline">
+                  Terms of Service
+                </a>
+                . Signing in with Google is optional and used only to save your personal workspace and run user-confirmed Workspace actions.
               </p>
             </div>
 
@@ -482,48 +484,150 @@ function StrideAppInner() {
               {!heroImgErr ? (
                 <img
                   src="./src/assets/images/hero_career_studio_1795435911821.jpg"
-                  alt="Sunlit modern career workspace desk"
+                  alt="Stride Career workspace desk for resume building and job applications"
                   referrerPolicy="no-referrer"
                   onError={() => setHeroImgErr(true)}
                   className="w-full h-full object-cover"
                 />
               ) : (
-                <div className="w-full h-full flex items-center justify-center p-8 text-slate-500">
-                  Stride Career Workspace
+                <div className="w-full h-full flex flex-col items-center justify-center p-8 text-center text-slate-600 space-y-2">
+                  <StrideLogo size="lg" />
+                  <p className="text-sm max-w-sm">
+                    ATS Resume PDF Studio · 50-Portal Discovery · Structured Interview Coaching
+                  </p>
                 </div>
               )}
             </div>
           </section>
 
           {/* 4-Column Full-Width Capability Strip below Hero Split */}
-          <section id="workflow" className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-5 pt-4 border-t border-slate-200">
-            <div className="bg-white border border-slate-200 rounded-xl p-5">
-              <p className="text-xs font-mono text-slate-400">01</p>
-              <h2 className="text-base font-semibold text-slate-900 mt-2">Upload &amp; Deep ATS Audit</h2>
-              <p className="text-sm text-slate-600 mt-1.5 leading-relaxed">
-                Upload your existing resume or build one fresh, score ATS readiness with High Thinking analysis, and hear SRII AI Friend&apos;s spoken review.
+          <section id="workflow" className="space-y-5 pt-6 border-t border-slate-200">
+            <div>
+              <h2 className="text-2xl font-bold text-slate-900">
+                What Stride Career Does — End-to-End Job &amp; Internship Workflow
+              </h2>
+              <p className="text-sm text-slate-600 mt-1">
+                Designed exclusively for lawful career preparation, resume authoring, and personal application management.
               </p>
             </div>
-            <div className="bg-white border border-slate-200 rounded-xl p-5">
-              <p className="text-xs font-mono text-slate-400">02</p>
-              <h2 className="text-base font-semibold text-slate-900 mt-2">One-Tap Gmail Applications</h2>
-              <p className="text-sm text-slate-600 mt-1.5 leading-relaxed">
-                Auto-draft role-specific cover letters, dispatch via Gmail after review, and scan recruiter replies in real time.
-              </p>
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-5">
+              <div className="bg-white border border-slate-200 rounded-xl p-5">
+                <p className="text-xs font-mono text-slate-400">01</p>
+                <h3 className="text-base font-semibold text-slate-900 mt-2">ATS Resume Studio &amp; PDF Builder</h3>
+                <p className="text-sm text-slate-600 mt-1.5 leading-relaxed">
+                  Upload an existing resume or build one from scratch, run ATS readiness scoring, and generate a clean A4 Resume PDF locally in your browser.
+                </p>
+              </div>
+              <div className="bg-white border border-slate-200 rounded-xl p-5">
+                <p className="text-xs font-mono text-slate-400">02</p>
+                <h3 className="text-base font-semibold text-slate-900 mt-2">50-Portal Discovery &amp; JD PDFs</h3>
+                <p className="text-sm text-slate-600 mt-1.5 leading-relaxed">
+                  Discover live internships and fresher openings across 50 public portals with verified source links, skill-match breakdowns, and formatted Job Description PDF previews.
+                </p>
+              </div>
+              <div id="coaching" className="bg-white border border-slate-200 rounded-xl p-5">
+                <p className="text-xs font-mono text-slate-400">03</p>
+                <h3 className="text-base font-semibold text-slate-900 mt-2">User-Confirmed Gmail &amp; Calendar</h3>
+                <p className="text-sm text-slate-600 mt-1.5 leading-relaxed">
+                  Review your cover letter, recipient email, and mandatory Resume PDF before confirming dispatch via Gmail, and optionally add deadlines to Google Calendar and Google Tasks.
+                </p>
+              </div>
+              <div id="workspace" className="bg-white border border-slate-200 rounded-xl p-5">
+                <p className="text-xs font-mono text-slate-400">04</p>
+                <h3 className="text-base font-semibold text-slate-900 mt-2">Interview Coach &amp; Skill Roadmaps</h3>
+                <p className="text-sm text-slate-600 mt-1.5 leading-relaxed">
+                  Practice role-specific technical, system design, and STAR behavioral interviews with 4-dimension rubric scoring, exportable PDF prep reports, and curated free courses.
+                </p>
+              </div>
             </div>
-            <div id="coaching" className="bg-white border border-slate-200 rounded-xl p-5">
-              <p className="text-xs font-mono text-slate-400">03</p>
-              <h2 className="text-base font-semibold text-slate-900 mt-2">Live Voice Interview Coach</h2>
-              <p className="text-sm text-slate-600 mt-1.5 leading-relaxed">
-                Hold real-time spoken mock rounds with SRII AI Friend, export quizzes to Google Forms, or spin up Google Meet rooms.
-              </p>
+          </section>
+
+          {/* Transparent Google Workspace APIs, Limited Use & Responsible AI Safety Section */}
+          <section id="google-apis" className="bg-white border border-slate-200 rounded-xl p-6 lg:p-8 space-y-6">
+            <div className="flex flex-wrap items-end justify-between gap-4 border-b border-slate-100 pb-4">
+              <div>
+                <h2 className="text-2xl font-bold text-slate-900">
+                  How Stride Career Uses Google APIs &amp; Protects Your Data
+                </h2>
+                <p className="text-sm text-slate-600 mt-1">
+                  Transparent, minimal-scope Google Workspace integration with full adherence to the Google API Services User Data Policy and Google APIs Terms of Service.
+                </p>
+              </div>
+              <div className="flex items-center gap-4 text-xs font-semibold">
+                <a href="./privacy-policy/" className="text-[#0B57D0] hover:underline whitespace-nowrap">
+                  Full Privacy Policy
+                </a>
+                <a href="./terms/" className="text-[#0B57D0] hover:underline whitespace-nowrap">
+                  Terms of Service
+                </a>
+              </div>
             </div>
-            <div id="workspace" className="bg-white border border-slate-200 rounded-xl p-5">
-              <p className="text-xs font-mono text-slate-400">04</p>
-              <h2 className="text-base font-semibold text-slate-900 mt-2">Calendar Alarms &amp; Courses</h2>
-              <p className="text-sm text-slate-600 mt-1.5 leading-relaxed">
-                Mark deadlines with Google Calendar &amp; browser alarms, track Google Tasks, and close skill gaps with live courses.
-              </p>
+
+            <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4 text-sm">
+              <div className="border border-slate-200 rounded-xl p-4 space-y-1.5 bg-slate-50/50">
+                <h3 className="font-semibold text-slate-900">Gmail (Send &amp; Read-Only)</h3>
+                <p className="text-xs text-slate-600 leading-relaxed">
+                  Used strictly to send your job application email with your Resume PDF after you review and confirm it, and to scan recruiter replies or sent application receipts when you click refresh.
+                </p>
+              </div>
+              <div className="border border-slate-200 rounded-xl p-4 space-y-1.5 bg-slate-50/50">
+                <h3 className="font-semibold text-slate-900">Google Calendar &amp; Tasks</h3>
+                <p className="text-xs text-slate-600 leading-relaxed">
+                  Used strictly to schedule application deadlines and interview reminders on your Google Calendar and create personal follow-up checklists in Google Tasks at your request.
+                </p>
+              </div>
+              <div className="border border-slate-200 rounded-xl p-4 space-y-1.5 bg-slate-50/50">
+                <h3 className="font-semibold text-slate-900">Google Forms &amp; Meet</h3>
+                <p className="text-xs text-slate-600 leading-relaxed">
+                  Used optionally to export your mock interview practice set into a self-assessment Google Form or generate a Google Meet link for a scheduled practice session.
+                </p>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 lg:grid-cols-2 gap-4 pt-2">
+              <div className="rounded-xl border border-blue-200 bg-blue-50/50 p-4 space-y-1.5">
+                <h3 className="text-sm font-semibold text-slate-900">
+                  Google API Limited Use &amp; Zero Model Training
+                </h3>
+                <p className="text-xs text-slate-700 leading-relaxed">
+                  Stride Career&apos;s use and transfer of information received from Google APIs adheres strictly to the{' '}
+                  <a
+                    href="https://developers.google.com/terms/api-services-user-data-policy"
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="text-[#0B57D0] font-medium hover:underline"
+                  >
+                    Google API Services User Data Policy
+                  </a>
+                  , including Limited Use requirements. OAuth tokens remain strictly in browser memory, user data is never sold or shared for ads, and Google Workspace data is never used to develop, improve, or train generalized AI or ML models.
+                </p>
+              </div>
+              <div className="rounded-xl border border-slate-200 bg-slate-50 p-4 space-y-1.5">
+                <h3 className="text-sm font-semibold text-slate-900">
+                  Google APIs Terms of Service &amp; Responsible AI Safety
+                </h3>
+                <p className="text-xs text-slate-700 leading-relaxed">
+                  Stride Career is exclusively a legitimate career, resume, job-discovery, and interview preparation platform compliant with the{' '}
+                  <a
+                    href="https://developers.google.com/terms"
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="text-[#0B57D0] font-medium hover:underline"
+                  >
+                    Google APIs Terms of Service
+                  </a>
+                  . It does not generate or edit intimate imagery, strictly prohibits AI-generated non-consensual intimate imagery (NCII), deepfakes, harassment, or spam, and allows instant access revocation at{' '}
+                  <a
+                    href="https://myaccount.google.com/permissions"
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="text-[#0B57D0] font-medium hover:underline"
+                  >
+                    myaccount.google.com/permissions
+                  </a>
+                  .
+                </p>
+              </div>
             </div>
           </section>
 
@@ -532,7 +636,7 @@ function StrideAppInner() {
             <div className="flex flex-wrap items-end justify-between gap-4">
               <div>
                 <h2 className="text-2xl font-bold text-slate-900">
-                  All 50 Job &amp; Internship Portals in One Place
+                  All 50 Job &amp; Internship Portals Supported by Stride Career
                 </h2>
                 <p className="text-sm text-slate-600 mt-1">
                   Organized across 6 hiring ecosystems — from Indian MNCs and campus drives to YC startups, government PSUs, and 100% remote global boards.
@@ -566,7 +670,11 @@ function StrideAppInner() {
             <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5">
               <StrideLogo size="sm" />
               <span aria-hidden="true">·</span>
-              <span>Personal AI Career Companion</span>
+              <span>AI Career Companion &amp; 50-Portal Job Platform</span>
+              <span aria-hidden="true">·</span>
+              <a href="mailto:sriarun9945@gmail.com" className="text-slate-600 hover:text-[#0B57D0]">
+                sriarun9945@gmail.com
+              </a>
             </div>
             <div className="flex flex-wrap items-center gap-5 shrink-0">
               <a
@@ -579,7 +687,7 @@ function StrideAppInner() {
                 href="./terms/"
                 className="font-medium text-slate-600 hover:text-[#0B57D0] transition-colors whitespace-nowrap"
               >
-                Terms &amp; Conditions
+                Terms of Service
               </a>
             </div>
           </div>

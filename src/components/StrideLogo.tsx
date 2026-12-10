@@ -49,7 +49,7 @@ export function StrideLogo({
         <span
           className={`${TEXT_SIZES[size]} font-bold tracking-tight text-slate-900 leading-none`}
         >
-          Stride
+          Stride Career
         </span>
       )}
     </span>

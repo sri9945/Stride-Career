@@ -220,8 +220,14 @@ function scheduleProactiveRenewal(user: User) {
   if (msUntilRenew <= 10_000) return;
 
   autoRenewTimer = window.setTimeout(() => {
-    if (auth.currentUser && auth.currentUser.uid === user.uid && user.email) {
-      void trySilentWorkspaceTokenRefresh(user);
+    if (auth.currentUser && auth.currentUser.uid === user.uid) {
+      // Keep Firebase session warm and check sibling tabs strictly without opening any popup
+      void auth.currentUser.getIdToken(false).catch(() => {});
+      try {
+        tokenChannel?.postMessage({ type: 'TOKEN_REQUEST', uid: user.uid });
+      } catch {
+        // ignore
+      }
     }
   }, Math.min(msUntilRenew, 60 * 60 * 1000));
 }
@@ -367,13 +373,26 @@ function loadGisScript(): Promise<boolean> {
   return gisScriptPromise;
 }
 
-export async function trySilentWorkspaceTokenRefresh(user: User): Promise<string | null> {
+export async function trySilentWorkspaceTokenRefresh(
+  user: User,
+  fromUserGesture = false
+): Promise<string | null> {
   const existing = getWorkspaceAccessToken();
   if (existing && cachedTokenExpiresAt - Date.now() > RENEW_BEFORE_EXPIRY_MS) {
     return existing;
   }
+  // GIS requestAccessToken opens an ephemeral popup internally — never invoke it outside an explicit user click
+  if (!fromUserGesture || typeof window === 'undefined') {
+    return null;
+  }
+  const navWithActivation = navigator as Navigator & {
+    userActivation?: { isActive?: boolean };
+  };
+  if (navWithActivation.userActivation && !navWithActivation.userActivation.isActive) {
+    return null;
+  }
   const clientId = (firebaseConfig as { oAuthClientId?: string }).oAuthClientId;
-  if (!clientId || !user.email || typeof window === 'undefined') {
+  if (!clientId || !user.email) {
     return null;
   }
   if (silentRefreshInFlight) {
@@ -385,6 +404,11 @@ export async function trySilentWorkspaceTokenRefresh(user: User): Promise<string
       const loaded = await loadGisScript();
       const oauth2 = window.google?.accounts?.oauth2;
       if (!loaded || !oauth2) return null;
+
+      // Re-verify gesture activation after async script load so the browser never blocks a popup
+      if (navWithActivation.userActivation && !navWithActivation.userActivation.isActive) {
+        return null;
+      }
 
       const token = await new Promise<{ accessToken: string; expiresInSec: number } | null>(
         (resolve) => {
@@ -442,15 +466,15 @@ export async function trySilentWorkspaceTokenRefresh(user: User): Promise<string
   return silentRefreshInFlight;
 }
 
-// Keep Firebase ID token & Workspace session alive when returning to an idle browser tab
+// Keep Firebase ID token & sibling-tab memory sync alive when returning to an idle browser tab (strictly zero popups)
 if (typeof document !== 'undefined') {
   document.addEventListener('visibilitychange', () => {
     if (document.visibilityState !== 'visible') return;
     const current = auth.currentUser;
     if (!current) return;
-    // Refresh Firebase session token quietly so cached login remains valid across days/weeks
+    // Refresh Firebase session token quietly via XHR so cached login remains valid across days/weeks
     void current.getIdToken(false).catch(() => {});
-    // If Workspace token expired or is expiring soon while tab slept, attempt silent refresh
+    // Ask any open sibling tab for its active in-memory Workspace token via BroadcastChannel (zero popups)
     const meta = getWorkspaceTokenMeta();
     if (!meta.hasToken || meta.minutesRemaining <= 5) {
       if (tokenChannel) {
@@ -460,7 +484,6 @@ if (typeof document !== 'undefined') {
           // ignore
         }
       }
-      void trySilentWorkspaceTokenRefresh(current);
     }
   });
 }
@@ -503,13 +526,6 @@ export function initAuthListener(onAuthChange: AuthStateCallback) {
         } catch {
           // ignore
         }
-
-        // Wait briefly for any sibling tab reply, otherwise try silent GIS renewal (zero popup)
-        window.setTimeout(() => {
-          if (!getWorkspaceAccessToken() && auth.currentUser?.uid === user.uid) {
-            void trySilentWorkspaceTokenRefresh(user);
-          }
-        }, 200);
       }
     } else {
       clearInMemoryToken(true);
@@ -616,12 +632,7 @@ export async function refreshWorkspaceMemoryOnly(): Promise<MemoryRefreshResult>
     }
   }
 
-  // Try silent GIS token renewal (no popup)
-  const silent = await trySilentWorkspaceTokenRefresh(current);
-  if (silent) {
-    return { token: silent, source: 'silent_gis', expiresAt: cachedTokenExpiresAt };
-  }
-
+  // Strictly zero-popup: do not invoke GIS requestAccessToken here because GIS opens an ephemeral popup
   return { token: null, source: 'cache_only', expiresAt: 0 };
 }
 
@@ -629,20 +640,20 @@ export async function reconnectGoogleWorkspace(
   forceConsent = false
 ): Promise<{ user: User; accessToken: string }> {
   const current = auth.currentUser;
-  // Step 1: Try strictly zero-popup memory + sibling tab + silent GIS renewal first!
+  // Step 1: Reuse valid in-memory token synchronously (0ms, zero popup)
   if (!forceConsent && current) {
-    const mem = await refreshWorkspaceMemoryOnly();
-    if (mem.token) {
-      return { user: current, accessToken: mem.token };
+    const existing = getWorkspaceAccessToken();
+    if (existing) {
+      return { user: current, accessToken: existing };
     }
   }
-  // Step 2: Only open popup when explicitly requested and silent renewal wasn't possible
+  // Step 2: Invoke popup synchronously on the user's click gesture so the browser never blocks it
   return signInWithGoogleWorkspace(forceConsent);
 }
 
 export async function ensureFreshWorkspaceToken(): Promise<string | null> {
-  const mem = await refreshWorkspaceMemoryOnly();
-  if (mem.token) return mem.token;
+  const existing = getWorkspaceAccessToken();
+  if (existing) return existing;
   const current = auth.currentUser;
   if (!current) return null;
   try {
